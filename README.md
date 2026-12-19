@@ -22,7 +22,7 @@ npm start
 
 Set `DEMO_MODE=false` and a valid `DATABASE_URL` before using a durable environment. The schema is in `schema.sql`; migrations require a configured PostgreSQL connection through `npm run migrate`.
 
-For an existing deployment, run `npm run migrate` with `DATABASE_URL_UNPOOLED` set to the direct PostgreSQL connection string before deploying the chat API changes. This applies `migrations/20261101_add_message_reply_reference.sql` transactionally and records it in `schema_migrations`; the migration adds nullable UUID reply references and the message deletion timestamp without removing existing messages.
+For an existing deployment, run `npm run migrate` with `DATABASE_URL_UNPOOLED` set to the direct PostgreSQL connection string before deploying. The migration runner applies all unapplied SQL files transactionally, including `migrations/20261219_add_voice_room_seats.sql`; it creates per-group seat records with database-enforced 1–8 seat bounds and unique seat/user ownership. Room seats expire after 45 seconds without a heartbeat so process failure cannot reserve seats indefinitely.
 
 Demo login:
 
@@ -50,7 +50,13 @@ Public profile responses expose display name, username, avatar, bio, level, and 
 
 In PostgreSQL mode, game rounds and predictions, follows, notifications, and group memberships use their existing tables. `POST /api/groups/:id/join` joins an active public group; private groups cannot be joined through this endpoint. Coin entry debits and prediction creation are committed together. Game-result settlement and notification creation are not implemented yet.
 
-Socket.IO events currently include `group.join`, `group.leave`, `typing`, and server-emitted `message.created`.
+Voice rooms are attached to existing group chats. Group membership authorizes both the existing persisted text chat and its live room; audience members are not seat-limited and can continue using the same group message feed. Seated clients exchange WebRTC offers and ICE candidates over authenticated Socket.IO events; audience clients are receive-only. Configure a coturn server for reliable connections across restrictive NATs:
+
+- `TURN_URL`: comma-separated `turn:` or `turns:` URLs
+- `TURN_SHARED_SECRET`: coturn REST API shared secret; this is never sent to browsers
+- `TURN_CREDENTIAL_TTL_SECONDS`: temporary credential lifetime, from 60 to 86400 seconds (default 3600)
+
+Without TURN configuration, clients use a public STUN server; some network pairs will not connect. Socket.IO events include `group.join`, `group.leave`, `typing`, `voice.room.join`, `voice.room.leave`, `voice.seat.join`, `voice.seat.leave`, `voice.seat.mute`, `voice.seat.heartbeat`, `voice.speaking`, `voice.signal`, and the server-emitted `voice.room.updated`, `message.created`, and `message.deleted` events.
 
 ## Virtual-only boundary
 

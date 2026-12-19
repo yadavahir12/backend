@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises'
 const schema = await readFile(new URL('../schema.sql', import.meta.url), 'utf8')
 const replyMigration = await readFile(new URL('../migrations/20261101_add_message_reply_reference.sql', import.meta.url), 'utf8')
 const adminRoundMigration = await readFile(new URL('../migrations/20261105_add_admin_round_management.sql', import.meta.url), 'utf8')
+const voiceRoomMigration = await readFile(new URL('../migrations/20261219_add_voice_room_seats.sql', import.meta.url), 'utf8')
 
 test('message reply migration matches UUID message IDs and preserves existing messages', () => {
   assert.match(schema, /CREATE TABLE IF NOT EXISTS messages\s*\(\s*id UUID PRIMARY KEY/)
@@ -23,4 +24,12 @@ test('admin round migration adds result timestamps and pause state without delet
   assert.match(adminRoundMigration, /prevent_finalized_game_result_update/)
   assert.match(adminRoundMigration, /NEW\.result IS DISTINCT FROM OLD\.result/)
   assert.doesNotMatch(adminRoundMigration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i)
+})
+
+test('voice room migration enforces eight seats and one seat per user in each group', () => {
+  assert.match(voiceRoomMigration, /seat_number BETWEEN 1 AND 8/)
+  assert.match(voiceRoomMigration, /PRIMARY KEY \(group_id, seat_number\)/)
+  assert.match(voiceRoomMigration, /UNIQUE \(group_id, user_id\)/)
+  assert.match(voiceRoomMigration, /expires_at TIMESTAMPTZ NOT NULL/)
+  assert.doesNotMatch(voiceRoomMigration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i)
 })

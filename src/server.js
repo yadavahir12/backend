@@ -4,10 +4,11 @@ import cookie from '@fastify/cookie'
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
 import { Server as SocketServer } from 'socket.io'
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { config, demoMode, pool, state } from './db.js'
 import { GAME_COLORS, compareTotalWins, generateFairGameResult, rankCoinBalances } from './gameRules.js'
 import { matchesOwnerEmail } from './ownerAccess.js'
+import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive } from './voiceRoomRules.js'
 import {
   createUser,
   createPrediction as createPersistentPrediction,
@@ -37,8 +38,14 @@ import {
   getGroups as getPersistentGroups,
   getGroupMessages as getPersistentGroupMessages,
   isGroupMember as isPersistentGroupMember,
+  claimVoiceSeat,
+  getVoiceRoomSeats,
+  getVoiceSeatSocket,
   joinGroup as joinPersistentGroup,
   markNotificationsRead as markPersistentNotificationsRead,
+  releaseVoiceSeat,
+  renewVoiceSeat,
+  setVoiceSeatState,
   getWallet as getPersistentWallet,
   getWalletTransactions as getPersistentWalletTransactions,
   getMyProfile,
@@ -231,6 +238,116 @@ async function publishOwnerDashboardUpdate() {
   } catch (error) {
     app.log.error(error, 'Unable to publish game dashboard update')
   }
+}
+
+const demoVoiceSeats = []
+const speakingUsers = new Map()
+const voiceRoomName = (groupId) => `voice:${groupId}`
+const voiceSeatLeaseMs = 45_000
+
+function getVoiceIceServers(userId) {
+  const servers = [{ urls: 'stun:stun.l.google.com:19302' }]
+  if (!config.TURN_URL || !config.TURN_SHARED_SECRET) return servers
+  const expiry = Math.floor(Date.now() / 1000) + config.TURN_CREDENTIAL_TTL_SECONDS
+  const username = `${expiry}:${userId}`
+  const credential = createHmac('sha1', config.TURN_SHARED_SECRET).update(username).digest('base64')
+  servers.push({ urls: config.TURN_URL.split(',').map((url) => url.trim()).filter(Boolean), username, credential })
+  return servers
+}
+
+async function canJoinVoiceRoom(groupId, userId) {
+  if (demoMode) {
+    const group = state.groups.find((item) => item.id === groupId)
+    return Boolean(group?.members?.some((member) => member.userId === userId || member.id === userId))
+  }
+  return isUuid(groupId) && isPersistentGroupMember(groupId, userId)
+}
+
+function pruneDemoSeats(groupId) {
+  const timestamp = Date.now()
+  for (let index = demoVoiceSeats.length - 1; index >= 0; index -= 1) {
+    if (demoVoiceSeats[index].groupId === groupId && demoVoiceSeats[index].expiresAt <= timestamp) demoVoiceSeats.splice(index, 1)
+  }
+}
+
+async function getVoiceSeats(groupId) {
+  if (!demoMode) return getVoiceRoomSeats(groupId)
+  pruneDemoSeats(groupId)
+  return Array.from({ length: 8 }, (_, index) => {
+    const seatNumber = index + 1
+    const seat = demoVoiceSeats.find((item) => item.groupId === groupId && item.seatNumber === seatNumber)
+    if (!seat) return { seatNumber, userId: null, username: null, displayName: null, avatarUrl: null, muted: true, speaking: false }
+    const user = state.users.find((item) => item.id === seat.userId)
+    const profile = state.profiles.find((item) => item.userId === seat.userId)
+    return {
+      seatNumber,
+      userId: seat.userId,
+      username: user?.username || 'Player',
+      displayName: profile?.displayName || user?.displayName || user?.username || 'Player',
+      avatarUrl: profile?.avatarUrl || null,
+      muted: seat.muted,
+      speaking: Boolean(speakingUsers.get(groupId)?.has(seat.userId)),
+    }
+  })
+}
+
+async function getVoiceSnapshot(groupId) {
+  const [seatRows, roomSockets] = await Promise.all([
+    getVoiceSeats(groupId),
+    io.in(voiceRoomName(groupId)).fetchSockets(),
+  ])
+  return buildVoiceSnapshot(seatRows, roomSockets, speakingUsers.get(groupId) || new Set())
+}
+
+async function publishVoiceSnapshot(groupId) {
+  io.to(voiceRoomName(groupId)).emit('voice.room.updated', await getVoiceSnapshot(groupId))
+}
+
+async function claimSeat(groupId, userId, socketId, seatNumber) {
+  if (!demoMode) return claimVoiceSeat({ groupId, userId, socketId, seatNumber })
+  return allocateVoiceSeat(demoVoiceSeats, { groupId, userId, socketId, seatNumber, leaseMs: voiceSeatLeaseMs })
+}
+
+async function releaseSeat(groupId, userId, socketId) {
+  if (!demoMode) return releaseVoiceSeat({ groupId, userId, socketId })
+  const index = demoVoiceSeats.findIndex((seat) => seat.groupId === groupId && seat.userId === userId && seat.socketId === socketId)
+  if (index < 0) return null
+  return demoVoiceSeats.splice(index, 1)[0].seatNumber
+}
+
+async function ownSeat(groupId, userId, socketId) {
+  if (!demoMode) return (await getVoiceSeatSocket({ groupId, userId })) === socketId
+  pruneDemoSeats(groupId)
+  return demoVoiceSeats.some((seat) => seat.groupId === groupId && seat.userId === userId && seat.socketId === socketId)
+}
+
+async function seatSocketId(groupId, userId) {
+  if (!demoMode) return getVoiceSeatSocket({ groupId, userId })
+  pruneDemoSeats(groupId)
+  return demoVoiceSeats.find((seat) => seat.groupId === groupId && seat.userId === userId)?.socketId || null
+}
+
+async function updateSeatMute(groupId, userId, socketId, muted) {
+  if (!demoMode) return setVoiceSeatState({ groupId, userId, socketId, muted })
+  const seat = demoVoiceSeats.find((item) => item.groupId === groupId && item.userId === userId && item.socketId === socketId)
+  if (!seat) return false
+  seat.muted = muted
+  seat.expiresAt = Date.now() + voiceSeatLeaseMs
+  return true
+}
+
+async function renewSeat(groupId, userId, socketId) {
+  if (!demoMode) return renewVoiceSeat({ groupId, userId, socketId })
+  const seat = demoVoiceSeats.find((item) => item.groupId === groupId && item.userId === userId && item.socketId === socketId)
+  if (!seat) return false
+  seat.expiresAt = Date.now() + voiceSeatLeaseMs
+  return true
+}
+
+function requireLiveVoiceSession(socket) {
+  if (isVoiceSessionActive(socket.authExpiresAt)) return true
+  socket.disconnect(true)
+  return false
 }
 
 app.get('/health', async () => ({ success: true, data: { status: 'ok', database: demoMode ? 'demo-memory' : 'postgres-configured', timestamp: now() } }))
@@ -604,6 +721,7 @@ app.post('/api/groups', { preHandler: requireAuth }, async (request, reply) => {
     name,
     icon: request.body.icon || null,
     ownerId: request.user.id,
+    members: [{ userId: request.user.id }],
     visibility: request.body.visibility || 'public',
     memberCount: 1,
     createdAt: now(),
@@ -998,7 +1116,8 @@ io.use(async (socket, next) => {
       ? state.users.find((item) => item.id === claims.sub)
       : await getUserById(claims.sub)
     if (!user || user.status !== 'active') throw new Error('Unauthorized')
-    socket.user = { sub: user.id, email: user.email }
+    socket.user = { sub: user.id, email: user.email, username: user.username, displayName: user.displayName }
+    socket.authExpiresAt = Number(claims.exp) * 1000
     next()
   } catch {
     next(new Error('Unauthorized'))
@@ -1038,6 +1157,167 @@ io.on('connection', (socket) => {
   socket.on('typing', ({ groupId, typing } = {}) => {
     if (typeof groupId === 'string' && socket.rooms.has(`group:${groupId}`)) {
       socket.to(`group:${groupId}`).emit('typing', { userId: socket.user.sub, typing })
+    }
+  })
+
+  socket.on('voice.room.join', async (groupId, acknowledge) => {
+    const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
+    try {
+      if (!requireLiveVoiceSession(socket)) return
+      if (typeof groupId !== 'string' || !await canJoinVoiceRoom(groupId, socket.user.sub)) {
+        respond({ success: false, error: { code: 'FORBIDDEN', message: 'Group access denied' } })
+        return
+      }
+      await socket.join(voiceRoomName(groupId))
+      socket.data.voiceGroups ||= new Set()
+      socket.data.voiceGroups.add(groupId)
+      respond({ success: true, data: { ...(await getVoiceSnapshot(groupId)), iceServers: getVoiceIceServers(socket.user.sub) } })
+      await publishVoiceSnapshot(groupId)
+    } catch (error) {
+      app.log.error(error, 'Unable to join voice room')
+      respond({ success: false, error: { code: 'INTERNAL', message: 'Unable to join voice room' } })
+    }
+  })
+
+  socket.on('voice.seat.join', async ({ groupId, seatNumber } = {}, acknowledge) => {
+    const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
+    try {
+      if (!requireLiveVoiceSession(socket)) return
+      if (typeof groupId !== 'string' || !socket.rooms.has(voiceRoomName(groupId))
+        || !await canJoinVoiceRoom(groupId, socket.user.sub)) {
+        respond({ success: false, error: { code: 'FORBIDDEN', message: 'Join this group voice room first' } })
+        return
+      }
+      const requestedSeat = seatNumber == null ? null : Number(seatNumber)
+      const allocatedSeat = await claimSeat(groupId, socket.user.sub, socket.id, requestedSeat)
+      respond({ success: true, data: { seatNumber: allocatedSeat } })
+      await publishVoiceSnapshot(groupId)
+    } catch (error) {
+      const messages = {
+        INVALID_VOICE_SEAT: 'Choose a seat from 1 to 8.',
+        VOICE_SEAT_IN_USE: 'Your account already has a seat open on another device.',
+        VOICE_ALREADY_SEATED: 'Leave your current seat before choosing another.',
+        VOICE_ROOM_FULL: 'All 8 seats are occupied. You can stay in the audience and request a seat later.',
+        VOICE_ROOM_FORBIDDEN: 'Group access denied',
+      }
+      if (!messages[error.message]) app.log.error(error, 'Unable to allocate voice seat')
+      respond({ success: false, error: { code: error.message || 'INTERNAL', message: messages[error.message] || 'Unable to join a seat' } })
+    }
+  })
+
+  socket.on('voice.seat.leave', async (groupId, acknowledge) => {
+    const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
+    if (typeof groupId !== 'string' || !socket.rooms.has(voiceRoomName(groupId))) {
+      respond({ success: false, error: { code: 'FORBIDDEN', message: 'Join this group voice room first' } })
+      return
+    }
+    try {
+      await releaseSeat(groupId, socket.user.sub, socket.id)
+      speakingUsers.get(groupId)?.delete(socket.user.sub)
+      respond({ success: true })
+      await publishVoiceSnapshot(groupId)
+    } catch (error) {
+      app.log.error(error, 'Unable to release voice seat')
+      respond({ success: false, error: { code: 'INTERNAL', message: 'Unable to leave seat' } })
+    }
+  })
+
+  socket.on('voice.seat.mute', async ({ groupId, muted } = {}, acknowledge) => {
+    const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
+    if (!requireLiveVoiceSession(socket) || typeof groupId !== 'string' || typeof muted !== 'boolean'
+      || !socket.rooms.has(voiceRoomName(groupId))
+      || !await ownSeat(groupId, socket.user.sub, socket.id)) {
+      respond({ success: false, error: { code: 'FORBIDDEN', message: 'Only your active seat can change microphone state' } })
+      return
+    }
+    try {
+      if (!await updateSeatMute(groupId, socket.user.sub, socket.id, muted)) {
+        respond({ success: false, error: { code: 'FORBIDDEN', message: 'Your seat is no longer active' } })
+        return
+      }
+      if (muted) speakingUsers.get(groupId)?.delete(socket.user.sub)
+      respond({ success: true })
+      await publishVoiceSnapshot(groupId)
+    } catch (error) {
+      app.log.error(error, 'Unable to update microphone state')
+      respond({ success: false, error: { code: 'INTERNAL', message: 'Unable to update microphone state' } })
+    }
+  })
+
+  socket.on('voice.seat.heartbeat', async (groupId) => {
+    if (!requireLiveVoiceSession(socket)) return
+    if (typeof groupId === 'string' && socket.rooms.has(voiceRoomName(groupId))) {
+      await renewSeat(groupId, socket.user.sub, socket.id)
+    }
+  })
+
+  socket.on('voice.speaking', async ({ groupId, speaking } = {}) => {
+    if (!requireLiveVoiceSession(socket) || typeof groupId !== 'string' || typeof speaking !== 'boolean'
+      || !socket.rooms.has(voiceRoomName(groupId))
+      || !await ownSeat(groupId, socket.user.sub, socket.id)) return
+    const seats = await getVoiceSeats(groupId)
+    const ownSeatState = seats.find((seat) => seat.userId === socket.user.sub)
+    if (!ownSeatState || ownSeatState.muted) return
+    if (!speaking) speakingUsers.get(groupId)?.delete(socket.user.sub)
+    else {
+      if (!speakingUsers.has(groupId)) speakingUsers.set(groupId, new Set())
+      speakingUsers.get(groupId).add(socket.user.sub)
+    }
+    await publishVoiceSnapshot(groupId)
+  })
+
+  socket.on('voice.signal', async ({ groupId, toUserId, signal } = {}) => {
+    if (!requireLiveVoiceSession(socket) || typeof groupId !== 'string' || typeof toUserId !== 'string'
+      || !socket.rooms.has(voiceRoomName(groupId))
+      || !signal || !['offer', 'answer', 'candidate'].includes(signal.type)) return
+    const senderIsSeated = await ownSeat(groupId, socket.user.sub, socket.id)
+    if ((!senderIsSeated && signal.type === 'offer') || toUserId === socket.user.sub) return
+    let serialized
+    try { serialized = JSON.stringify(signal) } catch { return }
+    if (serialized.length > 16_000) return
+    if (signal.type === 'candidate'
+      && (typeof signal.candidate?.candidate !== 'string' || signal.candidate.candidate.length > 2_048)) return
+    const seats = await getVoiceSeats(groupId)
+    const targetIsSeated = seats.some((seat) => seat.userId === toUserId)
+    if (senderIsSeated && !targetIsSeated && !['offer', 'candidate'].includes(signal.type)) return
+    if (!senderIsSeated && !targetIsSeated) return
+    const description = signal.sdp || signal.description?.sdp || ''
+    if (!senderIsSeated && signal.type === 'answer') {
+      const audioSections = description.split(/(?=^m=)/m).filter((section) => /^m=audio\b/m.test(section))
+      if (!audioSections.length || audioSections.some((section) => !/^a=(recvonly|inactive)\s*$/m.test(section))) return
+    }
+    const targetSocketId = targetIsSeated
+      ? await seatSocketId(groupId, toUserId)
+      : (await io.in(voiceRoomName(groupId)).fetchSockets()).find((peer) => peer.user?.sub === toUserId)?.id
+    const targetSocket = targetSocketId ? io.sockets.sockets.get(targetSocketId) : null
+    if (!targetSocket || !targetSocket.rooms.has(voiceRoomName(groupId))) return
+    targetSocket.emit('voice.signal', { groupId, fromUserId: socket.user.sub, signal })
+  })
+
+  socket.on('voice.room.leave', async (groupId, acknowledge) => {
+    const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
+    if (typeof groupId !== 'string' || !socket.rooms.has(voiceRoomName(groupId))) {
+      respond({ success: true })
+      return
+    }
+    try {
+      await releaseSeat(groupId, socket.user.sub, socket.id)
+      speakingUsers.get(groupId)?.delete(socket.user.sub)
+      await socket.leave(voiceRoomName(groupId))
+      socket.data.voiceGroups?.delete(groupId)
+      respond({ success: true })
+      await publishVoiceSnapshot(groupId)
+    } catch (error) {
+      app.log.error(error, 'Unable to leave voice room')
+      respond({ success: false, error: { code: 'INTERNAL', message: 'Unable to leave voice room' } })
+    }
+  })
+
+  socket.on('disconnect', async () => {
+    for (const groupId of socket.data.voiceGroups || []) {
+      const releasedSeat = await releaseSeat(groupId, socket.user.sub, socket.id)
+      if (releasedSeat != null) speakingUsers.get(groupId)?.delete(socket.user.sub)
+      await publishVoiceSnapshot(groupId)
     }
   })
 })

@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   adjustWallet,
+  claimVoiceSeat,
   createGroup,
   createMessage,
   deleteMessage,
@@ -63,6 +64,55 @@ function createFakePool(results, failAt, failure = new Error('database failure')
       const resultIndex = queryIndex++
       const result = results[resultIndex]
       return { rows: Array.isArray(result) ? result : result ? [result] : [] }
+    },
+  }
+}
+
+function createVoiceSeatPool() {
+  const seats = []
+  let transactionTail = Promise.resolve()
+  return {
+    seats,
+    async connect() {
+      let releaseLock = null
+      return {
+        async query(text, values = []) {
+          if (text === 'BEGIN') return { rows: [] }
+          if (text === 'COMMIT' || text === 'ROLLBACK') {
+            releaseLock?.()
+            return { rows: [] }
+          }
+          if (text.includes('pg_advisory_xact_lock')) {
+            const previous = transactionTail
+            transactionTail = new Promise((resolve) => { releaseLock = resolve })
+            await previous
+            return { rows: [] }
+          }
+          if (text.includes('FROM group_members gm')) return { rows: [{ authorized: true }] }
+          if (text.startsWith('DELETE FROM voice_room_seats')) {
+            const now = Date.now()
+            for (let index = seats.length - 1; index >= 0; index -= 1) {
+              if (seats[index].groupId === values[0] && seats[index].expiresAt <= now) seats.splice(index, 1)
+            }
+            return { rows: [] }
+          }
+          if (text.includes('SELECT seat_number, socket_id FROM voice_room_seats')) {
+            const seat = seats.find((item) => item.groupId === values[0] && item.userId === values[1])
+            return { rows: seat ? [{ seat_number: seat.seatNumber, socket_id: seat.socketId }] : [] }
+          }
+          if (text.startsWith('SELECT candidate.seat_number')) {
+            const occupied = new Set(seats.filter((item) => item.groupId === values[0]).map((item) => item.seatNumber))
+            const seatNumber = [1, 2, 3, 4, 5, 6, 7, 8].find((candidate) => !occupied.has(candidate))
+            return { rows: seatNumber ? [{ seat_number: seatNumber }] : [] }
+          }
+          if (text.startsWith('INSERT INTO voice_room_seats')) {
+            seats.push({ groupId: values[0], seatNumber: values[1], userId: values[2], socketId: values[3], expiresAt: Date.now() + 45000 })
+            return { rows: [] }
+          }
+          return { rows: [] }
+        },
+        release() {},
+      }
     },
   }
 }
@@ -1009,4 +1059,21 @@ test('reads persistent counts for the admin statistics endpoint', async () => {
   const database = createFakePool([{ users: 3, groups: 2, messages: 8, rounds: 4, transactions: 5, predictions: 6 }])
   assert.deepEqual(await getAdminStats(database), { users: 3, groups: 2, messages: 8, rounds: 4, transactions: 5, predictions: 6 })
   assert.match(database.calls[0].text, /FROM game_predictions/)
+})
+
+test('serializes simultaneous voice seat claims and never allocates more than eight seats', async () => {
+  const database = createVoiceSeatPool()
+  const outcomes = await Promise.allSettled(Array.from({ length: 12 }, (_, index) => claimVoiceSeat({
+    groupId: 'group-id',
+    userId: `user-${index}`,
+    socketId: `socket-${index}`,
+  }, database)))
+  const successes = outcomes.filter((outcome) => outcome.status === 'fulfilled')
+  const failures = outcomes.filter((outcome) => outcome.status === 'rejected')
+
+  assert.equal(successes.length, 8)
+  assert.equal(failures.length, 4)
+  assert.ok(failures.every((outcome) => outcome.reason.message === 'VOICE_ROOM_FULL'))
+  assert.deepEqual(successes.map((outcome) => outcome.value).sort(), [1, 2, 3, 4, 5, 6, 7, 8])
+  assert.equal(new Set(database.seats.map((seat) => seat.seatNumber)).size, 8)
 })

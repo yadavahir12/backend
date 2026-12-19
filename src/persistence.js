@@ -964,6 +964,130 @@ export async function isGroupMember(groupId, userId, database = pool) {
   return Boolean(result.rows[0])
 }
 
+export async function getVoiceRoomSeats(groupId, database = pool) {
+  await database.query('DELETE FROM voice_room_seats WHERE group_id = $1 AND expires_at <= now()', [groupId])
+  const result = await database.query(
+    `SELECT s.seat_number, s.user_id, s.muted, u.username,
+            COALESCE(p.display_name, u.username) AS display_name, p.avatar_url
+     FROM voice_room_seats s
+     JOIN users u ON u.id = s.user_id AND u.status = 'active'
+     LEFT JOIN profiles p ON p.user_id = u.id
+     WHERE s.group_id = $1 AND s.expires_at > now()
+     ORDER BY s.seat_number`,
+    [groupId],
+  )
+  return result.rows.map((row) => ({
+    seatNumber: Number(row.seat_number),
+    userId: row.user_id,
+    username: row.username,
+    displayName: row.display_name,
+    avatarUrl: row.avatar_url || null,
+    muted: row.muted,
+    speaking: false,
+  }))
+}
+
+export async function claimVoiceSeat({ groupId, userId, socketId, seatNumber = null }, database = pool) {
+  if (seatNumber != null && (!Number.isInteger(seatNumber) || seatNumber < 1 || seatNumber > 8)) throw new Error('INVALID_VOICE_SEAT')
+  return withTransaction(async (client) => {
+    await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [groupId])
+    const membership = await client.query(
+      `SELECT 1 FROM group_members gm
+       JOIN groups g ON g.id = gm.group_id AND g.status = 'active'
+       JOIN users u ON u.id = gm.user_id AND u.status = 'active'
+       WHERE gm.group_id = $1 AND gm.user_id = $2`,
+      [groupId, userId],
+    )
+    if (!membership.rows[0]) throw new Error('VOICE_ROOM_FORBIDDEN')
+
+    await client.query('DELETE FROM voice_room_seats WHERE group_id = $1 AND expires_at <= now()', [groupId])
+    const existing = await client.query(
+      `SELECT seat_number, socket_id FROM voice_room_seats
+       WHERE group_id = $1 AND user_id = $2 FOR UPDATE`,
+      [groupId, userId],
+    )
+    if (existing.rows[0]) {
+      if (existing.rows[0].socket_id !== socketId) throw new Error('VOICE_SEAT_IN_USE')
+      if (seatNumber != null && Number(existing.rows[0].seat_number) !== seatNumber) throw new Error('VOICE_ALREADY_SEATED')
+      await client.query(
+        `UPDATE voice_room_seats SET expires_at = now() + interval '45 seconds', updated_at = now()
+         WHERE group_id = $1 AND user_id = $2`,
+        [groupId, userId],
+      )
+      return Number(existing.rows[0].seat_number)
+    }
+
+    const available = seatNumber == null
+      ? await client.query(
+        `SELECT candidate.seat_number
+         FROM generate_series(1, 8) AS candidate(seat_number)
+         WHERE NOT EXISTS (
+           SELECT 1 FROM voice_room_seats occupied
+           WHERE occupied.group_id = $1 AND occupied.seat_number = candidate.seat_number
+         )
+         ORDER BY candidate.seat_number LIMIT 1`,
+        [groupId],
+      )
+      : await client.query(
+        `SELECT $2::smallint AS seat_number
+         WHERE NOT EXISTS (
+           SELECT 1 FROM voice_room_seats occupied
+           WHERE occupied.group_id = $1 AND occupied.seat_number = $2
+         )`,
+        [groupId, seatNumber],
+      )
+    if (!available.rows[0]) throw new Error('VOICE_ROOM_FULL')
+    const allocatedSeat = Number(available.rows[0].seat_number)
+    await client.query(
+      `INSERT INTO voice_room_seats (group_id, seat_number, user_id, socket_id, muted)
+       VALUES ($1, $2, $3, $4, true)`,
+      [groupId, allocatedSeat, userId, socketId],
+    )
+    return allocatedSeat
+  }, database)
+}
+
+export async function releaseVoiceSeat({ groupId, userId, socketId }, database = pool) {
+  const result = await database.query(
+    `DELETE FROM voice_room_seats
+     WHERE group_id = $1 AND user_id = $2 AND socket_id = $3
+     RETURNING seat_number`,
+    [groupId, userId, socketId],
+  )
+  return result.rows[0] ? Number(result.rows[0].seat_number) : null
+}
+
+export async function renewVoiceSeat({ groupId, userId, socketId }, database = pool) {
+  const result = await database.query(
+    `UPDATE voice_room_seats
+     SET expires_at = now() + interval '45 seconds', updated_at = now()
+     WHERE group_id = $1 AND user_id = $2 AND socket_id = $3
+     RETURNING seat_number`,
+    [groupId, userId, socketId],
+  )
+  return Boolean(result.rows[0])
+}
+
+export async function getVoiceSeatSocket({ groupId, userId }, database = pool) {
+  const result = await database.query(
+    `SELECT socket_id FROM voice_room_seats
+     WHERE group_id = $1 AND user_id = $2 AND expires_at > now()`,
+    [groupId, userId],
+  )
+  return result.rows[0]?.socket_id || null
+}
+
+export async function setVoiceSeatState({ groupId, userId, socketId, muted }, database = pool) {
+  const result = await database.query(
+    `UPDATE voice_room_seats
+     SET muted = $4, expires_at = now() + interval '45 seconds', updated_at = now()
+     WHERE group_id = $1 AND user_id = $2 AND socket_id = $3
+     RETURNING seat_number`,
+    [groupId, userId, socketId, muted],
+  )
+  return Boolean(result.rows[0])
+}
+
 export async function createGroup({ id = randomUUID(), name, icon = null, ownerId, visibility = 'public' }, database = pool) {
   return withTransaction(async (client) => {
     const inserted = await client.query(
