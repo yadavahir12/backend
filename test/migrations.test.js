@@ -27,6 +27,8 @@ test('admin round migration adds result timestamps and pause state without delet
 })
 
 test('voice room migration enforces eight seats and one seat per user in each group', () => {
+  assert.match(schema, /CREATE TABLE IF NOT EXISTS voice_room_seats/)
+  assert.match(schema, /CREATE INDEX IF NOT EXISTS voice_room_seats_expiry_idx/)
   assert.match(voiceRoomMigration, /seat_number BETWEEN 1 AND 8/)
   assert.match(voiceRoomMigration, /PRIMARY KEY \(group_id, seat_number\)/)
   assert.match(voiceRoomMigration, /UNIQUE \(group_id, user_id\)/)
