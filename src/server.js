@@ -77,22 +77,42 @@ const isUuid = (value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 const publicUser = (user) => ({ id: user.id, username: user.username, email: user.email, role: user.role, status: user.status, displayName: user.displayName })
 const demoPlayer = { name: 'Alex Morgan', username: '@alexm', coins: 1250, level: 18, currentXp: 720, wins: 142, gamesPlayed: 180 }
 function issueToken(user) { return jwt.sign({ sub: user.id, role: user.role }, config.JWT_SECRET, { expiresIn: '7d' }) }
+function getRequestToken(request) {
+  const authorization = request.headers.authorization
+  if (authorization) {
+    const bearer = authorization.match(/^Bearer\s+(.+)$/i)
+    return bearer ? { token: bearer[1].trim() } : { token: null, error: 'INVALID_TOKEN' }
+  }
+  return request.cookies.session ? { token: request.cookies.session } : { token: null, error: 'AUTH_REQUIRED' }
+}
 async function currentUser(request) {
-  const token = request.cookies.session || request.headers.authorization?.replace(/^Bearer\s+/i, '')
-  if (!token) return null
+  const { token, error: tokenError } = getRequestToken(request)
+  if (!token) return { error: tokenError }
   let claims
   try {
     claims = jwt.verify(token, config.JWT_SECRET)
-  } catch {
-    return null
+  } catch (error) {
+    return { error: error.name === 'TokenExpiredError' ? 'TOKEN_EXPIRED' : 'INVALID_TOKEN' }
   }
-  if (!demoMode) return getUserById(claims.sub)
-  return state.users.find((user) => user.id === claims.sub) || null
+  const user = !demoMode
+    ? await getUserById(claims.sub)
+    : state.users.find((item) => item.id === claims.sub) || null
+  return user ? { user } : { error: 'INVALID_TOKEN' }
 }
 async function requireAuth(request, reply) {
-  const user = await currentUser(request)
-  if (!user) return reply.code(401).send({ success: false, error: { code: 'UNAUTHORIZED', message: 'Authentication required' } })
-  request.user = user
+  const authentication = await currentUser(request)
+  if (!authentication.user) {
+    const messages = {
+      AUTH_REQUIRED: 'Authentication required',
+      TOKEN_EXPIRED: 'Your session has expired. Please sign in again.',
+      INVALID_TOKEN: 'Your session is invalid. Please sign in again.',
+    }
+    return reply.code(401).send({
+      success: false,
+      error: { code: authentication.error, message: messages[authentication.error] },
+    })
+  }
+  request.user = authentication.user
 }
 async function requireOwnerAdmin(request, reply) {
   await requireAuth(request, reply)

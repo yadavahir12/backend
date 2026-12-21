@@ -4,6 +4,7 @@ import { createServer } from 'node:net'
 import { once } from 'node:events'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import jwt from 'jsonwebtoken'
 import { matchesOwnerEmail } from '../src/ownerAccess.js'
 
 const serverPath = fileURLToPath(new URL('../src/server.js', import.meta.url))
@@ -55,11 +56,12 @@ async function stopBackend(child) {
   await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))])
 }
 
-async function apiRequest(baseUrl, path, { token, method = 'GET', body } = {}) {
+async function apiRequest(baseUrl, path, { token, cookie, method = 'GET', body } = {}) {
   const response = await fetch(`${baseUrl}${path}`, {
     method,
     headers: {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
       ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
@@ -108,6 +110,43 @@ test('group list returns the latest real message preview after sending', async (
       senderName: 'Alex Morgan',
       createdAt: messageResponse.body.data.createdAt,
     })
+  } finally {
+    await stopBackend(backend.child)
+  }
+})
+
+test('groups requires valid auth, prefers the Bearer token, and identifies expired tokens', async () => {
+  const backend = await startBackend('alex@example.com')
+  try {
+    const unauthenticated = await apiRequest(backend.baseUrl, '/api/groups')
+    assert.equal(unauthenticated.status, 401)
+    assert.equal(unauthenticated.body.error.code, 'AUTH_REQUIRED')
+
+    const login = await apiRequest(backend.baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: { username: 'alex@example.com', password: 'demo-password' },
+    })
+    assert.equal(login.status, 200)
+    const token = login.body.data.token
+    const groups = await apiRequest(backend.baseUrl, '/api/groups', {
+      token,
+      cookie: 'session=stale-cookie-token',
+    })
+    assert.equal(groups.status, 200)
+    assert.ok(Array.isArray(groups.body.data))
+
+    const expiredToken = jwt.sign(
+      { sub: 'demo-user-alex' },
+      'owner-access-test-secret-123456',
+      { expiresIn: -1 },
+    )
+    const expired = await apiRequest(backend.baseUrl, '/api/groups', { token: expiredToken })
+    assert.equal(expired.status, 401)
+    assert.equal(expired.body.error.code, 'TOKEN_EXPIRED')
+
+    const invalid = await apiRequest(backend.baseUrl, '/api/groups', { token: 'not-a-jwt' })
+    assert.equal(invalid.status, 401)
+    assert.equal(invalid.body.error.code, 'INVALID_TOKEN')
   } finally {
     await stopBackend(backend.child)
   }
