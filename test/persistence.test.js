@@ -217,7 +217,7 @@ test('looks up login names and authenticated users with parameterized SQL', asyn
   const user = { id: 'user-id', username: 'player', email: 'player@example.com', role: 'user', status: 'active', display_name: 'Player', password_hash: '$2b$12$hashed' }
   const database = createFakePool([user, user])
 
-  assert.equal((await getUserByLogin('PLAYER@EXAMPLE.COM', database)).id, 'user-id')
+  assert.equal((await getUserByLogin('  PLAYER@EXAMPLE.COM  ', database)).id, 'user-id')
   assert.deepEqual(database.calls[0].values, ['PLAYER@EXAMPLE.COM'])
   assert.match(database.calls[0].text, /WHERE lower\(u\.username\) = lower\(\$1\) OR lower\(u\.email\) = lower\(\$1\)/)
 

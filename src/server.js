@@ -398,12 +398,13 @@ app.post('/api/auth/register', async (request, reply) => {
   return reply.code(201).send({ success: true, data: { user: publicUser(user), token: issueToken(user) } })
 })
 app.post('/api/auth/login', async (request, reply) => {
-  const { username, password } = request.body || {}
+  const username = typeof request.body?.username === 'string' ? request.body.username.trim() : ''
+  const password = typeof request.body?.password === 'string' ? request.body.password : ''
   const user = demoMode
-    ? state.users.find((item) => item.username === username || item.email === username)
+    ? state.users.find((item) => item.username.toLowerCase() === username.toLowerCase() || item.email.toLowerCase() === username.toLowerCase())
     : await getUserByLogin(username || '')
   const passwordHash = user?.passwordHash || user?.password_hash
-  if (!user || !(await bcrypt.compare(password || '', passwordHash || ''))) return reply.code(401).send({ success: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid credentials' } })
+  if (!user || !(await bcrypt.compare(password, passwordHash || ''))) return reply.code(401).send({ success: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid credentials' } })
   if (user.status !== 'active') return reply.code(403).send({ success: false, error: { code: 'ACCOUNT_DISABLED', message: 'Account is not active' } })
   const responseUser = demoMode ? publicUser(user) : mapUser(user)
   return { success: true, data: { user: responseUser, token: issueToken(responseUser) } }

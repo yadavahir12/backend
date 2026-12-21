@@ -181,6 +181,7 @@ export async function createUser({ id = randomUUID(), username, email, passwordH
 }
 
 export async function getUserByLogin(login, database = pool) {
+  const identifier = String(login || '').trim()
   const result = await database.query(
     `SELECT u.id, u.username, u.email, u.password_hash, u.role, u.status,
             p.display_name
@@ -188,7 +189,7 @@ export async function getUserByLogin(login, database = pool) {
      LEFT JOIN profiles p ON p.user_id = u.id
      WHERE lower(u.username) = lower($1) OR lower(u.email) = lower($1)
      LIMIT 1`,
-    [login],
+    [identifier],
   )
   return result.rows[0] || null
 }

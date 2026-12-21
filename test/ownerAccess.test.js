@@ -21,15 +21,15 @@ async function reservePort() {
   return port
 }
 
-async function startBackend(ownerEmail) {
+async function startBackend(ownerEmail, { databaseUrl = '', useDemoMode = true } = {}) {
   const port = await reservePort()
   const child = spawn(process.execPath, [serverPath], {
     cwd: backendDirectory,
     env: {
       ...process.env,
       PORT: String(port),
-      DATABASE_URL: '',
-      DEMO_MODE: 'true',
+      DATABASE_URL: databaseUrl,
+      DEMO_MODE: useDemoMode ? 'true' : 'false',
       JWT_SECRET: 'owner-access-test-secret-123456',
       OWNER_EMAIL: ownerEmail,
     },
@@ -56,17 +56,18 @@ async function stopBackend(child) {
   await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 3000))])
 }
 
-async function apiRequest(baseUrl, path, { token, cookie, method = 'GET', body } = {}) {
+async function apiRequest(baseUrl, path, { token, cookie, origin, method = 'GET', body } = {}) {
   const response = await fetch(`${baseUrl}${path}`, {
     method,
     headers: {
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(cookie ? { Cookie: cookie } : {}),
+      ...(origin ? { Origin: origin } : {}),
       ...(body ? { 'Content-Type': 'application/json' } : {}),
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
   })
-  return { status: response.status, body: await response.json() }
+  return { status: response.status, body: await response.json(), headers: response.headers }
 }
 
 test('owner email matching is case-insensitive and denies missing configuration', () => {
@@ -147,6 +148,97 @@ test('groups requires valid auth, prefers the Bearer token, and identifies expir
     const invalid = await apiRequest(backend.baseUrl, '/api/groups', { token: 'not-a-jwt' })
     assert.equal(invalid.status, 401)
     assert.equal(invalid.body.error.code, 'INVALID_TOKEN')
+  } finally {
+    await stopBackend(backend.child)
+  }
+})
+
+test('login normalizes username/email, preserves credential checks, and CORS covers auth errors', async () => {
+  const backend = await startBackend('alex@example.com')
+  const origin = 'https://win-chat-frontend.vercel.app'
+  try {
+    const preflight = await fetch(`${backend.baseUrl}/api/auth/login`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: origin,
+        'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'content-type,authorization',
+      },
+    })
+    assert.equal(preflight.status, 204)
+    assert.equal(preflight.headers.get('access-control-allow-origin'), origin)
+    assert.match(preflight.headers.get('access-control-allow-headers'), /authorization/i)
+    assert.match(preflight.headers.get('access-control-allow-headers'), /content-type/i)
+
+    const invalidRegistration = await apiRequest(backend.baseUrl, '/api/auth/register', {
+      origin,
+      method: 'POST',
+      body: { username: '', email: '', password: '' },
+    })
+    assert.equal(invalidRegistration.status, 400)
+    assert.equal(invalidRegistration.headers.get('access-control-allow-origin'), origin)
+
+    const invalid = await apiRequest(backend.baseUrl, '/api/auth/login', {
+      origin,
+      method: 'POST',
+      body: { username: 'unknown@example.com', password: 'wrong-password' },
+    })
+    assert.equal(invalid.status, 401)
+    assert.equal(invalid.body.error.code, 'INVALID_CREDENTIALS')
+    assert.equal(invalid.headers.get('access-control-allow-origin'), origin)
+
+    const valid = await apiRequest(backend.baseUrl, '/api/auth/login', {
+      origin,
+      method: 'POST',
+      body: { username: '  ALEX@EXAMPLE.COM  ', password: 'demo-password' },
+    })
+    assert.equal(valid.status, 200)
+    assert.equal(valid.body.data.user.id, 'demo-user-alex')
+
+    const registration = await apiRequest(backend.baseUrl, '/api/auth/register', {
+      origin,
+      method: 'POST',
+      body: { username: '  new-login-test  ', email: ' NewLoginTest@Example.com ', password: 'valid-test-password' },
+    })
+    assert.equal(registration.status, 201)
+    assert.equal(registration.headers.get('access-control-allow-origin'), origin)
+
+    const forbidden = await apiRequest(backend.baseUrl, '/api/admin/stats', {
+      origin,
+      token: registration.body.data.token,
+    })
+    assert.equal(forbidden.status, 403)
+    assert.equal(forbidden.headers.get('access-control-allow-origin'), origin)
+
+    const notFound = await apiRequest(backend.baseUrl, '/api/does-not-exist', { origin })
+    assert.equal(notFound.status, 404)
+    assert.equal(notFound.headers.get('access-control-allow-origin'), origin)
+
+    const registeredLogin = await apiRequest(backend.baseUrl, '/api/auth/login', {
+      origin,
+      method: 'POST',
+      body: { username: '  NEWLOGINTEST@EXAMPLE.COM ', password: 'valid-test-password' },
+    })
+    assert.equal(registeredLogin.status, 200)
+    assert.equal(registeredLogin.body.data.user.email, 'newlogintest@example.com')
+  } finally {
+    await stopBackend(backend.child)
+  }
+})
+
+test('database errors on login still include allowed-origin CORS headers', async () => {
+  const backend = await startBackend('alex@example.com', {
+    databaseUrl: 'postgres://test:test@127.0.0.1:1/otazexplay?connect_timeout=1',
+    useDemoMode: false,
+  })
+  try {
+    const response = await apiRequest(backend.baseUrl, '/api/auth/login', {
+      origin: 'https://win-chat-frontend.vercel.app',
+      method: 'POST',
+      body: { username: 'test-user', password: 'test-password' },
+    })
+    assert.equal(response.status, 500)
+    assert.equal(response.headers.get('access-control-allow-origin'), 'https://win-chat-frontend.vercel.app')
   } finally {
     await stopBackend(backend.child)
   }
