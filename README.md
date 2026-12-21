@@ -24,6 +24,8 @@ Set `DEMO_MODE=false` and a valid `DATABASE_URL` before using a durable environm
 
 For an existing deployment, run `npm run migrate` with `DATABASE_URL_UNPOOLED` set to the direct PostgreSQL connection string before deploying. The migration runner applies all unapplied SQL files transactionally, including `migrations/20261219_add_voice_room_seats.sql`; it creates per-group seat records with database-enforced 1–8 seat bounds and unique seat/user ownership. Room seats expire after 45 seconds without a heartbeat so process failure cannot reserve seats indefinitely.
 
+For Render, run the service from the `backend` directory with `npm start`, set `DEMO_MODE=false`, provide the runtime PostgreSQL `DATABASE_URL`, and set `CLIENT_URL=https://win-chat-frontend.vercel.app`. Use the pooled PostgreSQL URL for application requests; use a direct URL as `DATABASE_URL_UNPOOLED` for migrations.
+
 Demo login:
 
 - Username: `@alexm`
@@ -33,7 +35,8 @@ Do not use these credentials outside local development.
 
 ## API
 
-- `GET /health`
+- `GET /health` reports process liveness; it does not query PostgreSQL.
+- `GET /ready` checks PostgreSQL with `SELECT 1` and returns `503` while the database is unavailable.
 - `/api/auth/*`
 - `/api/users/*`
 - `/api/wallet/*`

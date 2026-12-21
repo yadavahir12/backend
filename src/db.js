@@ -2,7 +2,14 @@ import pg from 'pg'
 import { config, demoMode } from './config.js'
 
 const { Pool } = pg
-export const pool = config.DATABASE_URL ? new Pool({ connectionString: config.DATABASE_URL }) : null
+export const pool = config.DATABASE_URL
+  ? new Pool({
+      connectionString: config.DATABASE_URL,
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 30000,
+      keepAlive: true,
+    })
+  : null
 
 const state = {
   users: [], profiles: [], wallets: [], transactions: [], packages: [20, 50, 200, 499, 999].map((price, index) => ({ id: `package-${price}`, amountInr: price, coinAmount: [15, 45, 220, 720, 1820][index], displayOrder: index + 1, isActive: true })),

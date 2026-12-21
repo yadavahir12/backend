@@ -67,10 +67,18 @@ const corsOrigins = [...new Set([
   'http://localhost:5173',
   'http://127.0.0.1:5173',
 ].filter((origin) => origin && origin !== '*'))]
-const corsOptions = { origin: corsOrigins, credentials: true, methods: ['GET', 'HEAD', 'POST', 'PATCH', 'DELETE'] }
+const corsOptions = {
+  origin: corsOrigins,
+  credentials: true,
+  methods: ['GET', 'HEAD', 'POST', 'PATCH', 'DELETE'],
+  exposedHeaders: ['Retry-After'],
+}
 await app.register(cors, corsOptions)
 await app.register(cookie)
 const io = new SocketServer(app.server, { cors: corsOptions })
+pool?.on('error', (error) => {
+  app.log.error({ code: error.code, message: error.message }, 'Unexpected PostgreSQL pool error')
+})
 
 const now = () => new Date().toISOString()
 const isUuid = (value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
@@ -370,7 +378,20 @@ function requireLiveVoiceSession(socket) {
   return false
 }
 
-app.get('/health', async () => ({ success: true, data: { status: 'ok', database: demoMode ? 'demo-memory' : 'postgres-configured', timestamp: now() } }))
+app.get('/health', async () => ({ success: true, data: { status: 'ok', database: demoMode ? 'demo-memory' : 'configured', timestamp: now() } }))
+app.get('/ready', async (request, reply) => {
+  if (demoMode) return { success: true, data: { status: 'ready', database: 'demo-memory' } }
+  try {
+    await pool.query('SELECT 1')
+    return { success: true, data: { status: 'ready', database: 'available' } }
+  } catch (error) {
+    request.log.error({ code: error.code, message: error.message }, 'Database readiness check failed')
+    return reply.code(503).send({
+      success: false,
+      error: { code: 'DATABASE_UNAVAILABLE', message: 'The database is temporarily unavailable.' },
+    })
+  }
+})
 app.post('/api/auth/register', async (request, reply) => {
   const { username, email, password, displayName = username } = request.body || {}
   if (!username || !email || !password || password.length < 8) return reply.code(400).send({ success: false, error: { code: 'INVALID_INPUT', message: 'Username, email, and an 8-character password are required' } })

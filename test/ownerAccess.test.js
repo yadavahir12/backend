@@ -157,6 +157,15 @@ test('login normalizes username/email, preserves credential checks, and CORS cov
   const backend = await startBackend('alex@example.com')
   const origin = 'https://win-chat-frontend.vercel.app'
   try {
+    const health = await apiRequest(backend.baseUrl, '/health', { origin })
+    assert.equal(health.status, 200)
+    assert.equal(health.body.data.status, 'ok')
+    const ready = await apiRequest(backend.baseUrl, '/ready', { origin })
+    assert.equal(ready.status, 200)
+    assert.equal(ready.body.data.status, 'ready')
+    assert.equal(ready.headers.get('access-control-allow-origin'), origin)
+    assert.match(ready.headers.get('access-control-expose-headers'), /retry-after/i)
+
     const preflight = await fetch(`${backend.baseUrl}/api/auth/login`, {
       method: 'OPTIONS',
       headers: {
@@ -169,6 +178,17 @@ test('login normalizes username/email, preserves credential checks, and CORS cov
     assert.equal(preflight.headers.get('access-control-allow-origin'), origin)
     assert.match(preflight.headers.get('access-control-allow-headers'), /authorization/i)
     assert.match(preflight.headers.get('access-control-allow-headers'), /content-type/i)
+
+    const socketPreflight = await fetch(`${backend.baseUrl}/socket.io/?EIO=4&transport=polling`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: origin,
+        'Access-Control-Request-Method': 'GET',
+        'Access-Control-Request-Headers': 'content-type',
+      },
+    })
+    assert.equal(socketPreflight.status, 204)
+    assert.equal(socketPreflight.headers.get('access-control-allow-origin'), origin)
 
     const invalidRegistration = await apiRequest(backend.baseUrl, '/api/auth/register', {
       origin,
@@ -186,6 +206,12 @@ test('login normalizes username/email, preserves credential checks, and CORS cov
     assert.equal(invalid.status, 401)
     assert.equal(invalid.body.error.code, 'INVALID_CREDENTIALS')
     assert.equal(invalid.headers.get('access-control-allow-origin'), origin)
+
+    for (const path of ['/api/users/me', '/api/groups', '/api/groups/demo-color-chasers/messages']) {
+      const protectedResponse = await apiRequest(backend.baseUrl, path, { origin })
+      assert.equal(protectedResponse.status, 401, `${path} should require authentication`)
+      assert.equal(protectedResponse.headers.get('access-control-allow-origin'), origin)
+    }
 
     const valid = await apiRequest(backend.baseUrl, '/api/auth/login', {
       origin,
@@ -232,6 +258,13 @@ test('database errors on login still include allowed-origin CORS headers', async
     useDemoMode: false,
   })
   try {
+    const readiness = await apiRequest(backend.baseUrl, '/ready', {
+      origin: 'https://win-chat-frontend.vercel.app',
+    })
+    assert.equal(readiness.status, 503)
+    assert.equal(readiness.body.error.code, 'DATABASE_UNAVAILABLE')
+    assert.equal(readiness.headers.get('access-control-allow-origin'), 'https://win-chat-frontend.vercel.app')
+
     const response = await apiRequest(backend.baseUrl, '/api/auth/login', {
       origin: 'https://win-chat-frontend.vercel.app',
       method: 'POST',
