@@ -10,6 +10,7 @@ import { GAME_COLORS, compareTotalWins, generateFairGameResult, rankCoinBalances
 import { matchesOwnerEmail } from './ownerAccess.js'
 import { countOnlineGroupMembers } from './groupPresenceRules.js'
 import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive } from './voiceRoomRules.js'
+import { buildVoiceMusicSnapshot, isVoiceMusicOwner, updateVoiceMusicSession } from './voiceMusicRules.js'
 import {
   createUser,
   createPrediction as createPersistentPrediction,
@@ -272,6 +273,8 @@ async function publishOwnerDashboardUpdate() {
 
 const demoVoiceSeats = []
 const speakingUsers = new Map()
+const groupMusicSessions = new Map()
+const groupMusicPeerTargets = new Map()
 const voiceRoomName = (groupId) => `voice:${groupId}`
 const voiceSeatLeaseMs = 45_000
 
@@ -288,9 +291,38 @@ function getVoiceIceServers(userId) {
 async function canJoinVoiceRoom(groupId, userId) {
   if (demoMode) {
     const group = state.groups.find((item) => item.id === groupId)
-    return Boolean(group?.members?.some((member) => member.userId === userId || member.id === userId))
+    return Boolean(group && (group.ownerId === userId
+      || group.members?.some((member) => member.userId === userId || member.id === userId)))
   }
   return isUuid(groupId) && isPersistentGroupMember(groupId, userId)
+}
+
+async function isGroupOwner(groupId, userId) {
+  if (demoMode) {
+    const group = state.groups.find((item) => item.id === groupId)
+    return isVoiceMusicOwner(group?.ownerId, userId)
+  }
+  if (!isUuid(groupId)) return false
+  return isVoiceMusicOwner((await getPersistentGroup(groupId))?.ownerId, userId)
+}
+
+function getGroupMusicSnapshot(groupId) {
+  return buildVoiceMusicSnapshot(groupMusicSessions.get(groupId))
+}
+
+function stopGroupMusic(groupId, ownerId) {
+  const current = groupMusicSessions.get(groupId)
+  if (!current || current.ownerId !== ownerId || current.status === 'stopped') return
+
+  const stopped = updateVoiceMusicSession(current, {
+    groupId,
+    ownerId,
+    action: 'stop',
+  })
+  const music = buildVoiceMusicSnapshot(stopped)
+  groupMusicSessions.delete(groupId)
+  groupMusicPeerTargets.delete(groupId)
+  io.to(voiceRoomName(groupId)).emit('voice.music.state', music)
 }
 
 async function getUserGroupIds(userId) {
@@ -1250,7 +1282,14 @@ io.on('connection', (socket) => {
       await socket.join(voiceRoomName(groupId))
       socket.data.voiceGroups ||= new Set()
       socket.data.voiceGroups.add(groupId)
-      respond({ success: true, data: { ...(await getVoiceSnapshot(groupId)), iceServers: getVoiceIceServers(socket.user.sub) } })
+      respond({
+        success: true,
+        data: {
+          ...(await getVoiceSnapshot(groupId)),
+          iceServers: getVoiceIceServers(socket.user.sub),
+          music: getGroupMusicSnapshot(groupId),
+        },
+      })
       await publishVoiceSnapshot(groupId)
     } catch (error) {
       app.log.error(error, 'Unable to join voice room')
@@ -1373,6 +1412,139 @@ io.on('connection', (socket) => {
     targetSocket.emit('voice.signal', { groupId, fromUserId: socket.user.sub, signal })
   })
 
+  socket.on('voice.music.control', async ({ groupId, action, fileName, position } = {}, acknowledge) => {
+    const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
+    if (!requireLiveVoiceSession(socket) || typeof groupId !== 'string'
+      || !socket.rooms.has(voiceRoomName(groupId))) {
+      respond({ success: false, error: { code: 'FORBIDDEN', message: 'Join this group voice room first' } })
+      return
+    }
+
+    try {
+      const authorized = await canJoinVoiceRoom(groupId, socket.user.sub)
+        && await isGroupOwner(groupId, socket.user.sub)
+      if (!authorized || !socket.rooms.has(voiceRoomName(groupId))) {
+        respond({ success: false, error: { code: 'FORBIDDEN', message: 'Only the group owner can control room music' } })
+        return
+      }
+
+      const session = updateVoiceMusicSession(groupMusicSessions.get(groupId), {
+        groupId,
+        ownerId: socket.user.sub,
+        action,
+        fileName,
+        position,
+      })
+      const music = getGroupMusicSnapshot(groupId)
+      if (action === 'stop') {
+        groupMusicSessions.delete(groupId)
+        groupMusicPeerTargets.delete(groupId)
+      } else {
+        groupMusicSessions.set(groupId, session)
+        if (action === 'play') groupMusicPeerTargets.set(groupId, new Set())
+      }
+      io.to(voiceRoomName(groupId)).emit('voice.music.state', music)
+      respond({ success: true, data: music })
+    } catch (error) {
+      const messages = {
+        INVALID_MUSIC_ACTION: 'Music action is invalid.',
+        INVALID_MUSIC_FILE: 'Select an audio file before playing music.',
+        INVALID_MUSIC_POSITION: 'Music playback position is invalid.',
+        MUSIC_SESSION_NOT_FOUND: 'There is no music session to control.',
+        INVALID_MUSIC_STATE: 'That music control is not available right now.',
+      }
+      if (!messages[error.message]) app.log.error(error, 'Unable to update room music state')
+      respond({
+        success: false,
+        error: {
+          code: messages[error.message] ? error.message : 'INTERNAL',
+          message: messages[error.message] || 'Unable to update room music.',
+        },
+      })
+    }
+  })
+
+  socket.on('voice.music.signal', async ({ groupId, toUserId, signal } = {}, acknowledge) => {
+    const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
+    if (!requireLiveVoiceSession(socket) || typeof groupId !== 'string'
+      || typeof toUserId !== 'string' || toUserId === socket.user.sub
+      || !socket.rooms.has(voiceRoomName(groupId))
+      || !signal || !['offer', 'answer', 'candidate'].includes(signal.type)) {
+      respond({ success: false, error: { code: 'FORBIDDEN', message: 'Music signaling is not authorized' } })
+      return
+    }
+
+    try {
+      const session = groupMusicSessions.get(groupId)
+      if (!session || !['playing', 'paused'].includes(session.status)
+        || !await isGroupOwner(groupId, session.ownerId)) {
+        respond({ success: false, error: { code: 'FORBIDDEN', message: 'There is no active owner music session' } })
+        return
+      }
+      if (!socket.rooms.has(voiceRoomName(groupId))) {
+        respond({ success: false, error: { code: 'FORBIDDEN', message: 'Join this group voice room first' } })
+        return
+      }
+      const senderIsOwner = socket.user.sub === session.ownerId
+      const senderIsMember = senderIsOwner
+        || await canJoinVoiceRoom(groupId, socket.user.sub)
+      const allowedSignal = senderIsOwner
+        ? ['offer', 'candidate'].includes(signal.type)
+        : toUserId === session.ownerId
+          && groupMusicPeerTargets.get(groupId)?.has(socket.user.sub)
+          && ['answer', 'candidate'].includes(signal.type)
+      if (!senderIsMember || !allowedSignal) {
+        respond({ success: false, error: { code: 'FORBIDDEN', message: 'Music signaling is not authorized' } })
+        return
+      }
+
+      let serialized
+      try {
+        serialized = JSON.stringify(signal)
+      } catch {
+        respond({ success: false, error: { code: 'INVALID_SIGNAL', message: 'Music signal is invalid' } })
+        return
+      }
+      if (serialized.length > 16_000) {
+        respond({ success: false, error: { code: 'INVALID_SIGNAL', message: 'Music signal is too large' } })
+        return
+      }
+      if (signal.type === 'candidate'
+        && (typeof signal.candidate?.candidate !== 'string' || signal.candidate.candidate.length > 2_048)) {
+        respond({ success: false, error: { code: 'INVALID_SIGNAL', message: 'Music ICE candidate is invalid' } })
+        return
+      }
+      if (signal.type !== 'candidate' && (typeof signal.sdp !== 'string' || !signal.sdp)) {
+        respond({ success: false, error: { code: 'INVALID_SIGNAL', message: 'Music session description is invalid' } })
+        return
+      }
+      if (!senderIsOwner && signal.type === 'answer') {
+        const description = signal.sdp || signal.description?.sdp || ''
+        const audioSections = description.split(/(?=^m=)/m).filter((section) => /^m=audio\b/m.test(section))
+        if (!audioSections.length || audioSections.some((section) => !/^a=(recvonly|inactive)\s*$/m.test(section))) {
+          respond({ success: false, error: { code: 'INVALID_SIGNAL', message: 'Music receiver must not send microphone audio' } })
+          return
+        }
+      }
+
+      const roomSockets = await io.in(voiceRoomName(groupId)).fetchSockets()
+      const targetSocket = roomSockets.find((peer) => peer.user?.sub === toUserId && peer.id !== socket.id)
+      if (!targetSocket) {
+        respond({ success: false, error: { code: 'NOT_FOUND', message: 'Music recipient is no longer in the room' } })
+        return
+      }
+      if (senderIsOwner && signal.type === 'offer') {
+        if (!groupMusicPeerTargets.has(groupId)) groupMusicPeerTargets.set(groupId, new Set())
+        groupMusicPeerTargets.get(groupId).add(toUserId)
+      }
+      targetSocket.emit('voice.music.signal', { groupId, fromUserId: socket.user.sub, signal })
+      respond({ success: true })
+    } catch (error) {
+      app.log.error(error, 'Unable to relay room music signal')
+      respond({ success: false, error: { code: 'INTERNAL', message: 'Unable to connect room music' } })
+    }
+  })
+
   socket.on('voice.room.leave', async (groupId, acknowledge) => {
     const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
     if (typeof groupId !== 'string' || !socket.rooms.has(voiceRoomName(groupId))) {
@@ -1380,6 +1552,8 @@ io.on('connection', (socket) => {
       return
     }
     try {
+      groupMusicPeerTargets.get(groupId)?.delete(socket.user.sub)
+      stopGroupMusic(groupId, socket.user.sub)
       await releaseSeat(groupId, socket.user.sub, socket.id)
       speakingUsers.get(groupId)?.delete(socket.user.sub)
       await socket.leave(voiceRoomName(groupId))
@@ -1394,6 +1568,8 @@ io.on('connection', (socket) => {
 
   socket.on('disconnect', async () => {
     for (const groupId of socket.data.voiceGroups || []) {
+      groupMusicPeerTargets.get(groupId)?.delete(socket.user.sub)
+      stopGroupMusic(groupId, socket.user.sub)
       const releasedSeat = await releaseSeat(groupId, socket.user.sub, socket.id)
       if (releasedSeat != null) speakingUsers.get(groupId)?.delete(socket.user.sub)
       await publishVoiceSnapshot(groupId)
