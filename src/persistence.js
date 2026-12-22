@@ -965,6 +965,18 @@ export async function isGroupMember(groupId, userId, database = pool) {
   return Boolean(result.rows[0])
 }
 
+export async function getGroupIdsForUser(userId, database = pool) {
+  const result = await database.query(
+    `SELECT gm.group_id
+     FROM group_members gm
+     JOIN groups g ON g.id = gm.group_id AND g.status = 'active'
+     JOIN users u ON u.id = gm.user_id AND u.status = 'active'
+     WHERE gm.user_id = $1`,
+    [userId],
+  )
+  return result.rows.map((row) => row.group_id)
+}
+
 export async function getVoiceRoomSeats(groupId, database = pool) {
   await database.query('DELETE FROM voice_room_seats WHERE group_id = $1 AND expires_at <= now()', [groupId])
   const result = await database.query(

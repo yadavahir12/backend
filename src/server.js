@@ -8,6 +8,7 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { config, demoMode, pool, state } from './db.js'
 import { GAME_COLORS, compareTotalWins, generateFairGameResult, rankCoinBalances } from './gameRules.js'
 import { matchesOwnerEmail } from './ownerAccess.js'
+import { countOnlineGroupMembers } from './groupPresenceRules.js'
 import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive } from './voiceRoomRules.js'
 import {
   createUser,
@@ -36,6 +37,7 @@ import {
   getPersistentLeaderboard,
   getGroup as getPersistentGroup,
   getGroups as getPersistentGroups,
+  getGroupIdsForUser as getPersistentGroupIdsForUser,
   getGroupMessages as getPersistentGroupMessages,
   isGroupMember as isPersistentGroupMember,
   claimVoiceSeat,
@@ -289,6 +291,27 @@ async function canJoinVoiceRoom(groupId, userId) {
     return Boolean(group?.members?.some((member) => member.userId === userId || member.id === userId))
   }
   return isUuid(groupId) && isPersistentGroupMember(groupId, userId)
+}
+
+async function getUserGroupIds(userId) {
+  if (!demoMode) return getPersistentGroupIdsForUser(userId)
+  return state.groups
+    .filter((group) => group.ownerId === userId
+      || group.members?.some((member) => member.userId === userId || member.id === userId))
+    .map((group) => group.id)
+}
+
+async function publishGroupPresence(groupId) {
+  try {
+    const sockets = await io.fetchSockets()
+    io.to(`group:${groupId}`).emit('group.presence.updated', {
+      groupId,
+      onlineCount: countOnlineGroupMembers(groupId, sockets),
+    })
+  } catch (error) {
+    app.log.error({ err: error, groupId }, 'Unable to publish group presence')
+    io.to(`group:${groupId}`).emit('group.presence.error', { groupId })
+  }
 }
 
 function pruneDemoSeats(groupId) {
@@ -1166,6 +1189,18 @@ io.use(async (socket, next) => {
   }
 })
 io.on('connection', (socket) => {
+  socket.data.userId = socket.user.sub
+  socket.data.groupIds = []
+  void (async () => {
+    try {
+      const groupIds = await getUserGroupIds(socket.user.sub)
+      socket.data.groupIds = [...new Set([...socket.data.groupIds, ...groupIds])]
+      if (socket.connected) await Promise.all(groupIds.map(publishGroupPresence))
+    } catch (error) {
+      app.log.error({ err: error, userId: socket.user.sub }, 'Unable to initialize group presence')
+    }
+  })()
+
   socket.on('admin.game.join', async (acknowledge) => {
     const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
     if (!matchesOwnerEmail(socket.user.email, config.OWNER_EMAIL)) {
@@ -1187,6 +1222,8 @@ io.on('connection', (socket) => {
         return
       }
       await socket.join(`group:${groupId}`)
+      socket.data.groupIds = [...new Set([...(socket.data.groupIds || []), groupId])]
+      await publishGroupPresence(groupId)
       respond({ success: true })
     } catch (error) {
       app.log.error(error, 'Unable to authorize Socket.IO group join')
@@ -1361,6 +1398,7 @@ io.on('connection', (socket) => {
       if (releasedSeat != null) speakingUsers.get(groupId)?.delete(socket.user.sub)
       await publishVoiceSnapshot(groupId)
     }
+    await Promise.all((socket.data.groupIds || []).map(publishGroupPresence))
   })
 })
 
