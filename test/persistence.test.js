@@ -234,21 +234,38 @@ test('looks up login names and authenticated users with parameterized SQL', asyn
 })
 
 test('updates username and profile fields in one parameterized transaction', async () => {
+  const avatarUrl = 'data:image/jpeg;base64,/9j/AA=='
   const database = createFakePool([
     { id: 'user-id', username: 'player', email: 'player@example.com', role: 'user', status: 'active', display_name: 'Player' },
     { id: 'user-id', username: 'new-player', email: 'player@example.com', role: 'user', status: 'active' },
-    { user_id: 'user-id', display_name: 'New Name', bio: 'Updated bio', level: 1, experience: 0, privacy: {} },
+    { user_id: 'user-id', display_name: 'New Name', bio: 'Updated bio', avatar_url: avatarUrl, level: 1, experience: 0, privacy: {} },
   ])
 
-  const result = await updateProfile('user-id', { username: 'new-player', displayName: 'New Name', bio: 'Updated bio' }, database)
+  const result = await updateProfile('user-id', { username: 'new-player', displayName: 'New Name', bio: 'Updated bio', avatarUrl }, database)
 
   assert.equal(result.user.username, 'new-player')
   assert.equal(result.profile.displayName, 'New Name')
   assert.equal(result.profile.bio, 'Updated bio')
+  assert.equal(result.profile.avatarUrl, avatarUrl)
   assert.match(database.calls[2].text, /username = COALESCE\(\$2, username\)/)
   assert.deepEqual(database.calls[2].values, ['user-id', 'new-player'])
-  assert.deepEqual(database.calls[3].values, ['user-id', 'New Name', 'Updated bio'])
+  assert.match(database.calls[3].text, /avatar_url = CASE WHEN \$4::boolean THEN \$5::text ELSE avatar_url END/)
+  assert.deepEqual(database.calls[3].values, ['user-id', 'New Name', 'Updated bio', true, avatarUrl])
   assert.equal(database.calls.at(-1).text, 'COMMIT')
+})
+
+test('preserves the existing photo when updating other profile fields', async () => {
+  const avatarUrl = 'data:image/png;base64,iVBORw0KGgo='
+  const database = createFakePool([
+    { id: 'user-id', username: 'player', email: 'player@example.com', role: 'user', status: 'active', display_name: 'Player' },
+    { id: 'user-id', username: 'player', email: 'player@example.com', role: 'user', status: 'active' },
+    { user_id: 'user-id', display_name: 'Updated Name', bio: '', avatar_url: avatarUrl, level: 1, experience: 0, privacy: {} },
+  ])
+
+  const result = await updateProfile('user-id', { displayName: 'Updated Name' }, database)
+
+  assert.equal(result.profile.avatarUrl, avatarUrl)
+  assert.deepEqual(database.calls[3].values, ['user-id', 'Updated Name', null, false, null])
 })
 
 test('reads wallet balance and mapped transaction history from Postgres', async () => {

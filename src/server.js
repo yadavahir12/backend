@@ -10,6 +10,7 @@ import { GAME_COLORS, compareTotalWins, generateFairGameResult, rankCoinBalances
 import { matchesOwnerEmail } from './ownerAccess.js'
 import { countOnlineGroupMembers } from './groupPresenceRules.js'
 import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive } from './voiceRoomRules.js'
+import { isValidProfileAvatarDataUrl, MAX_PROFILE_AVATAR_BYTES } from './profileAvatar.js'
 import {
   createUser,
   createPrediction as createPersistentPrediction,
@@ -492,11 +493,21 @@ app.get('/api/users/:username/profile', async (request, reply) => {
   }
 })
 app.patch('/api/users/me', { preHandler: requireAuth }, async (request, reply) => {
-  const { displayName, username, bio } = request.body || {}
+  const { displayName, username, bio, avatarUrl } = request.body || {}
+  if (avatarUrl !== undefined && !isValidProfileAvatarDataUrl(avatarUrl)) {
+    return reply.code(400).send({
+      success: false,
+      error: {
+        code: 'INVALID_AVATAR',
+        message: `Profile photos must be valid PNG, JPEG, or WEBP images no larger than ${MAX_PROFILE_AVATAR_BYTES / 1024} KB.`,
+      },
+    })
+  }
   if (!demoMode) {
     try {
-      const updated = await updateProfile(request.user.id, { displayName, username, bio })
+      const updated = await updateProfile(request.user.id, { displayName, username, bio, avatarUrl })
       if (!updated) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'User not found' } })
+      if (avatarUrl !== undefined) io.emit('profile.avatar.updated', { userId: request.user.id, avatarUrl: updated.profile.avatarUrl })
       return { success: true, data: updated }
     } catch (error) {
       if (error.code === '23505') return reply.code(409).send({ success: false, error: { code: 'DUPLICATE_USER', message: 'Username already exists' } })
@@ -507,6 +518,7 @@ app.patch('/api/users/me', { preHandler: requireAuth }, async (request, reply) =
   if (username) request.user.username = username.trim()
   const profile = state.profiles.find((item) => item.userId === request.user.id)
   if (bio !== undefined) profile.bio = String(bio)
+  if (avatarUrl !== undefined) profile.avatarUrl = avatarUrl
   profile.displayName = request.user.displayName
   return { success: true, data: { user: publicUser(request.user), profile } }
 })

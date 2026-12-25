@@ -260,7 +260,7 @@ export async function getProfileByUsername(username, database = pool) {
   }
 }
 
-export async function updateProfile(userId, { username, displayName, bio }, database = pool) {
+export async function updateProfile(userId, { username, displayName, bio, avatarUrl }, database = pool) {
   return withTransaction(async (client) => {
     const existing = await client.query(
       `SELECT u.id, u.username, u.email, u.role, u.status, p.display_name
@@ -282,10 +282,12 @@ export async function updateProfile(userId, { username, displayName, bio }, data
     )
     const updatedProfile = await client.query(
       `UPDATE profiles
-       SET display_name = $2, bio = COALESCE($3, bio), updated_at = now()
+       SET display_name = $2, bio = COALESCE($3, bio),
+           avatar_url = CASE WHEN $4::boolean THEN $5::text ELSE avatar_url END,
+           updated_at = now()
        WHERE user_id = $1
        RETURNING user_id, display_name, bio, avatar_url, level, experience, privacy, created_at, updated_at`,
-      [userId, nextDisplayName, bio === undefined ? null : String(bio)],
+      [userId, nextDisplayName, bio === undefined ? null : String(bio), avatarUrl !== undefined, avatarUrl ?? null],
     )
     return {
       user: mapUser({ ...updatedUser.rows[0], display_name: nextDisplayName }),
