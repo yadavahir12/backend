@@ -52,3 +52,19 @@ export function buildVoiceSnapshot(seatRows, roomSockets, speakingUsers = new Se
 export function isVoiceSessionActive(expiresAt, now = Date.now()) {
   return Number.isFinite(expiresAt) && expiresAt > now
 }
+
+export function removeSpeakingUser(speakingUsers, groupId, userId) {
+  const groupSpeakers = speakingUsers.get(groupId)
+  if (!groupSpeakers) return
+  groupSpeakers.delete(userId)
+  if (groupSpeakers.size === 0) speakingUsers.delete(groupId)
+}
+
+export function pruneSpeakingUsers(speakingUsers, groupId, activeSpeakerIds) {
+  const groupSpeakers = speakingUsers.get(groupId)
+  if (!groupSpeakers) return
+  for (const userId of groupSpeakers) {
+    if (!activeSpeakerIds.has(userId)) groupSpeakers.delete(userId)
+  }
+  if (groupSpeakers.size === 0) speakingUsers.delete(groupId)
+}

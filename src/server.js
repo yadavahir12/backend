@@ -9,7 +9,7 @@ import { config, demoMode, pool, state } from './db.js'
 import { GAME_COLORS, compareTotalWins, generateFairGameResult, rankCoinBalances } from './gameRules.js'
 import { matchesOwnerEmail } from './ownerAccess.js'
 import { countOnlineGroupMembers } from './groupPresenceRules.js'
-import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive } from './voiceRoomRules.js'
+import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive, pruneSpeakingUsers, removeSpeakingUser } from './voiceRoomRules.js'
 import { isValidProfileAvatarDataUrl, MAX_PROFILE_AVATAR_BYTES } from './profileAvatar.js'
 import {
   createUser,
@@ -348,6 +348,9 @@ async function getVoiceSnapshot(groupId) {
     getVoiceSeats(groupId),
     io.in(voiceRoomName(groupId)).fetchSockets(),
   ])
+  pruneSpeakingUsers(speakingUsers, groupId, new Set(
+    seatRows.filter((seat) => seat.userId && !seat.muted).map((seat) => seat.userId),
+  ))
   return buildVoiceSnapshot(seatRows, roomSockets, speakingUsers.get(groupId) || new Set())
 }
 
@@ -1310,7 +1313,7 @@ io.on('connection', (socket) => {
     }
     try {
       await releaseSeat(groupId, socket.user.sub, socket.id)
-      speakingUsers.get(groupId)?.delete(socket.user.sub)
+      removeSpeakingUser(speakingUsers, groupId, socket.user.sub)
       respond({ success: true })
       await publishVoiceSnapshot(groupId)
     } catch (error) {
@@ -1332,7 +1335,7 @@ io.on('connection', (socket) => {
         respond({ success: false, error: { code: 'FORBIDDEN', message: 'Your seat is no longer active' } })
         return
       }
-      if (muted) speakingUsers.get(groupId)?.delete(socket.user.sub)
+      if (muted) removeSpeakingUser(speakingUsers, groupId, socket.user.sub)
       respond({ success: true })
       await publishVoiceSnapshot(groupId)
     } catch (error) {
@@ -1355,7 +1358,7 @@ io.on('connection', (socket) => {
     const seats = await getVoiceSeats(groupId)
     const ownSeatState = seats.find((seat) => seat.userId === socket.user.sub)
     if (!ownSeatState || ownSeatState.muted) return
-    if (!speaking) speakingUsers.get(groupId)?.delete(socket.user.sub)
+    if (!speaking) removeSpeakingUser(speakingUsers, groupId, socket.user.sub)
     else {
       if (!speakingUsers.has(groupId)) speakingUsers.set(groupId, new Set())
       speakingUsers.get(groupId).add(socket.user.sub)
@@ -1366,7 +1369,7 @@ io.on('connection', (socket) => {
   socket.on('voice.signal', async ({ groupId, toUserId, signal } = {}) => {
     if (!requireLiveVoiceSession(socket) || typeof groupId !== 'string' || typeof toUserId !== 'string'
       || !socket.rooms.has(voiceRoomName(groupId))
-      || !signal || !['offer', 'answer', 'candidate'].includes(signal.type)) return
+      || !signal || !['offer', 'answer', 'candidate', 'restart'].includes(signal.type)) return
     const senderIsSeated = await ownSeat(groupId, socket.user.sub, socket.id)
     if ((!senderIsSeated && signal.type === 'offer') || toUserId === socket.user.sub) return
     let serialized
@@ -1376,7 +1379,7 @@ io.on('connection', (socket) => {
       && (typeof signal.candidate?.candidate !== 'string' || signal.candidate.candidate.length > 2_048)) return
     const seats = await getVoiceSeats(groupId)
     const targetIsSeated = seats.some((seat) => seat.userId === toUserId)
-    if (senderIsSeated && !targetIsSeated && !['offer', 'candidate'].includes(signal.type)) return
+    if (senderIsSeated && !targetIsSeated && !['offer', 'candidate', 'restart'].includes(signal.type)) return
     if (!senderIsSeated && !targetIsSeated) return
     const description = signal.sdp || signal.description?.sdp || ''
     if (!senderIsSeated && signal.type === 'answer') {
@@ -1399,7 +1402,7 @@ io.on('connection', (socket) => {
     }
     try {
       await releaseSeat(groupId, socket.user.sub, socket.id)
-      speakingUsers.get(groupId)?.delete(socket.user.sub)
+      removeSpeakingUser(speakingUsers, groupId, socket.user.sub)
       await socket.leave(voiceRoomName(groupId))
       socket.data.voiceGroups?.delete(groupId)
       respond({ success: true })
@@ -1413,7 +1416,7 @@ io.on('connection', (socket) => {
   socket.on('disconnect', async () => {
     for (const groupId of socket.data.voiceGroups || []) {
       const releasedSeat = await releaseSeat(groupId, socket.user.sub, socket.id)
-      if (releasedSeat != null) speakingUsers.get(groupId)?.delete(socket.user.sub)
+      if (releasedSeat != null) removeSpeakingUser(speakingUsers, groupId, socket.user.sub)
       await publishVoiceSnapshot(groupId)
     }
     await Promise.all((socket.data.groupIds || []).map(publishGroupPresence))

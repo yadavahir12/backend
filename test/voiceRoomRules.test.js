@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive } from '../src/voiceRoomRules.js'
+import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive, pruneSpeakingUsers, removeSpeakingUser } from '../src/voiceRoomRules.js'
 
 test('allocates exactly seats 1 through 8 and rejects a ninth speaker', async () => {
   const seats = []
@@ -44,4 +44,20 @@ test('rejects expired or missing voice session expirations', () => {
   assert.equal(isVoiceSessionActive(2000, 1000), true)
   assert.equal(isVoiceSessionActive(1000, 1000), false)
   assert.equal(isVoiceSessionActive(Number.NaN, 1000), false)
+})
+
+test('removes empty speaking-user sets while preserving active group speakers', () => {
+  const speakingUsers = new Map([
+    ['empty-after-removal', new Set(['last-speaker'])],
+    ['still-active', new Set(['speaker-a', 'speaker-b'])],
+  ])
+
+  removeSpeakingUser(speakingUsers, 'empty-after-removal', 'last-speaker')
+  removeSpeakingUser(speakingUsers, 'still-active', 'speaker-a')
+
+  assert.equal(speakingUsers.has('empty-after-removal'), false)
+  assert.deepEqual([...speakingUsers.get('still-active')], ['speaker-b'])
+  removeSpeakingUser(speakingUsers, 'unknown', 'speaker')
+  pruneSpeakingUsers(speakingUsers, 'still-active', new Set())
+  assert.equal(speakingUsers.has('still-active'), false)
 })
