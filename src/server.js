@@ -68,6 +68,7 @@ const corsOrigins = [...new Set([
   'https://win-chat-frontend.vercel.app',
   'https://win-chat-frontend-two.vercel.app',
   'http://localhost:5173',
+  'https://localhost',
   'http://127.0.0.1:5173',
 ].filter((origin) => origin && origin !== '*'))]
 const corsOptions = {
