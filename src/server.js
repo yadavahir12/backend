@@ -14,11 +14,12 @@ import { isValidProfileAvatarDataUrl, MAX_PROFILE_AVATAR_BYTES } from './profile
 import {
   deleteAndroidDeviceTokens,
   getAllAndroidDeviceTokens,
+  getAndroidDeviceTokenSummaryForUsername,
   getAndroidDeviceTokensForUser,
   registerAndroidDeviceToken,
   removeAndroidDeviceToken,
 } from './androidDeviceTokens.js'
-import { sendAndroidNotification } from './firebaseMessaging.js'
+import { inspectFirebaseAdminInitialization, sendAndroidNotification } from './firebaseMessaging.js'
 import { registerFcmRoutes } from './fcmRoutes.js'
 import {
   createUser,
@@ -153,8 +154,10 @@ registerFcmRoutes(app, {
     register: registerAndroidDeviceToken,
     remove: removeAndroidDeviceToken,
     getForUser: getAndroidDeviceTokensForUser,
+    getSummaryForUsername: getAndroidDeviceTokenSummaryForUsername,
     getAll: getAllAndroidDeviceTokens,
   },
+  inspectFirebaseAdmin: inspectFirebaseAdminInitialization,
   sendNotification: (tokens, notification) => sendAndroidNotification(tokens, notification, {
     deleteTokens: deleteAndroidDeviceTokens,
   }),

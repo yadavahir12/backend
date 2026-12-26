@@ -1,5 +1,8 @@
 import { z } from 'zod'
-import { FirebaseMessagingConfigurationError } from './firebaseMessaging.js'
+import {
+  FirebaseMessagingConfigurationError,
+  inspectFirebaseAdminInitialization,
+} from './firebaseMessaging.js'
 
 const tokenRegistrationSchema = z.object({
   token: z.string().trim().min(1).max(4096),
@@ -69,6 +72,7 @@ export function registerFcmRoutes(app, {
   databaseAvailable,
   tokenStore,
   sendNotification,
+  inspectFirebaseAdmin = inspectFirebaseAdminInitialization,
 }) {
   app.post('/api/users/me/android-device-tokens', { preHandler: requireAuth }, async (request, reply) => {
     if (!databaseAvailable()) return sendUnavailableError(reply)
@@ -102,6 +106,32 @@ export function registerFcmRoutes(app, {
       })
     }
     return { success: true, data: null }
+  })
+
+  app.get('/api/admin/notifications/android/diagnostics', { preHandler: requireOwnerAdmin }, async (_request, reply) => {
+    if (!databaseAvailable()) return sendUnavailableError(reply)
+
+    const firebaseAdmin = inspectFirebaseAdmin()
+    const target = await tokenStore.getSummaryForUsername('raviyadav')
+    const hasExpectedAndroidTokenCount = target.activeAndroidTokenCount === 3
+
+    return {
+      success: true,
+      data: {
+        ownerAccess: {
+          ownerEmailConfigured: true,
+          authenticatedEmailMatchesOwner: true,
+        },
+        firebaseAdmin,
+        targetUser: {
+          username: 'raviyadav',
+          ...target,
+          hasExpectedAndroidTokenCount,
+        },
+        readyForIndividualNotification:
+          firebaseAdmin.initialized && target.found && target.active && hasExpectedAndroidTokenCount,
+      },
+    }
   })
 
   app.post('/api/admin/notifications/android/users/:userId', { preHandler: requireOwnerAdmin }, async (request, reply) => {

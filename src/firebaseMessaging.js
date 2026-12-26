@@ -1,3 +1,4 @@
+import { createPrivateKey } from 'node:crypto'
 import { cert, getApps, initializeApp } from 'firebase-admin/app'
 import { getMessaging } from 'firebase-admin/messaging'
 import { config } from './config.js'
@@ -48,6 +49,7 @@ function getMessagingClient() {
   }
 
   try {
+    createPrivateKey(serviceAccount.private_key)
     const app = getApps().find((item) => item.name === APP_NAME)
       || initializeApp({
         credential: cert(serviceAccount),
@@ -59,6 +61,16 @@ function getMessagingClient() {
       'FCM_CONFIGURATION_INVALID',
       'Firebase Admin credentials are invalid',
     )
+  }
+}
+
+export function inspectFirebaseAdminInitialization() {
+  try {
+    getMessagingClient()
+    return { initialized: true }
+  } catch (error) {
+    if (!(error instanceof FirebaseMessagingConfigurationError)) throw error
+    return { initialized: false, errorCode: error.code }
   }
 }
 

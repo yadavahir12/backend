@@ -13,6 +13,7 @@ function createHarness() {
   const app = Fastify({ logger: false })
   const records = new Map()
   const sends = []
+  const firebaseChecks = []
   const users = new Map([
     ['owner-token', { id: ownerId, email: 'owner@example.com' }],
     ['user-token', { id: userId, email: 'user@example.com' }],
@@ -59,6 +60,10 @@ function createHarness() {
     async getAll() {
       return [...records.values()].map((record) => record.token)
     },
+    async getSummaryForUsername(username) {
+      assert.equal(username, 'raviyadav')
+      return { found: true, active: true, activeAndroidTokenCount: 3 }
+    },
   }
 
   registerFcmRoutes(app, {
@@ -66,12 +71,16 @@ function createHarness() {
     requireOwnerAdmin,
     databaseAvailable: () => true,
     tokenStore,
+    inspectFirebaseAdmin() {
+      firebaseChecks.push(true)
+      return { initialized: true }
+    },
     sendNotification: async (tokens, notification) => {
       sends.push({ tokens, notification })
       return { deviceCount: tokens.length, sentCount: tokens.length, failedCount: 0, removedTokenCount: 0 }
     },
   })
-  return { app, records, sends }
+  return { app, records, sends, firebaseChecks }
 }
 
 test('FCM token routes require authentication and restrict token access to the owning user', async () => {
@@ -183,6 +192,51 @@ test('only the owner administrator can send user and broadcast Android notificat
     assert.equal(broadcast.statusCode, 200)
     assert.equal(JSON.parse(broadcast.body).data.deviceCount, 2)
     assert.equal(sends.length, 2)
+  } finally {
+    await app.close()
+  }
+})
+
+test('FCM diagnostics require owner access and report readiness without sending or exposing secrets', async () => {
+  const { app, sends, firebaseChecks } = createHarness()
+  try {
+    const unauthenticated = await app.inject({
+      method: 'GET',
+      url: '/api/admin/notifications/android/diagnostics',
+    })
+    assert.equal(unauthenticated.statusCode, 401)
+
+    const forbidden = await app.inject({
+      method: 'GET',
+      url: '/api/admin/notifications/android/diagnostics',
+      headers: { authorization: 'user-token' },
+    })
+    assert.equal(forbidden.statusCode, 403)
+    assert.equal(firebaseChecks.length, 0)
+
+    const response = await app.inject({
+      method: 'GET',
+      url: '/api/admin/notifications/android/diagnostics',
+      headers: { authorization: 'owner-token' },
+    })
+    const body = JSON.parse(response.body)
+    assert.equal(response.statusCode, 200)
+    assert.deepEqual(body.data.ownerAccess, {
+      ownerEmailConfigured: true,
+      authenticatedEmailMatchesOwner: true,
+    })
+    assert.deepEqual(body.data.firebaseAdmin, { initialized: true })
+    assert.deepEqual(body.data.targetUser, {
+      username: 'raviyadav',
+      found: true,
+      active: true,
+      activeAndroidTokenCount: 3,
+      hasExpectedAndroidTokenCount: true,
+    })
+    assert.equal(body.data.readyForIndividualNotification, true)
+    assert.equal(firebaseChecks.length, 1)
+    assert.equal(sends.length, 0)
+    assert.doesNotMatch(response.body, /owner@example\.com|device-token|private_key|JWT/i)
   } finally {
     await app.close()
   }

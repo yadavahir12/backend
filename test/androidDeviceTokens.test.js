@@ -2,9 +2,30 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   deleteAndroidDeviceTokens,
+  getAndroidDeviceTokenSummaryForUsername,
   registerAndroidDeviceToken,
   removeAndroidDeviceToken,
 } from '../src/androidDeviceTokens.js'
+
+test('Android token summary counts records without returning token values', async () => {
+  let call
+  const database = {
+    async query(text, values) {
+      call = { text, values }
+      return { rows: [{ status: 'active', token_count: 3 }] }
+    },
+  }
+
+  const summary = await getAndroidDeviceTokenSummaryForUsername('raviyadav', database)
+  assert.deepEqual(summary, {
+    found: true,
+    active: true,
+    activeAndroidTokenCount: 3,
+  })
+  assert.match(call.text, /COUNT\(t\.id\)::int AS token_count/)
+  assert.doesNotMatch(call.text, /SELECT\s+t\.token/i)
+  assert.deepEqual(call.values, ['raviyadav'])
+})
 
 test('Android token registration is idempotent for its owner and rejects another owner', async () => {
   const calls = []

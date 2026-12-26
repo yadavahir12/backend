@@ -42,6 +42,26 @@ export async function getAndroidDeviceTokensForUser(userId, database = pool) {
   return result.rows.map((row) => row.token)
 }
 
+export async function getAndroidDeviceTokenSummaryForUsername(username, database = pool) {
+  if (!database) throw new Error('DATABASE_URL is required to inspect Android device tokens')
+  const result = await database.query(
+    `SELECT u.status, COUNT(t.id)::int AS token_count
+     FROM users u
+     LEFT JOIN android_device_tokens t ON t.user_id = u.id AND t.platform = 'android'
+     WHERE u.username = $1
+     GROUP BY u.status`,
+    [username],
+  )
+  const row = result.rows[0]
+  return row
+    ? {
+        found: true,
+        active: row.status === 'active',
+        activeAndroidTokenCount: row.status === 'active' ? row.token_count : 0,
+      }
+    : { found: false, active: false, activeAndroidTokenCount: 0 }
+}
+
 export async function getAllAndroidDeviceTokens(database = pool) {
   if (!database) throw new Error('DATABASE_URL is required to send Android notifications')
   const result = await database.query(
