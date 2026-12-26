@@ -1,5 +1,5 @@
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
-CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY, username TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, phone_number TEXT, phone_verified BOOLEAN NOT NULL DEFAULT false CHECK (NOT phone_verified OR phone_number IS NOT NULL), must_change_password BOOLEAN NOT NULL DEFAULT false, auth_token_version INTEGER NOT NULL DEFAULT 0 CHECK (auth_token_version >= 0), status TEXT NOT NULL DEFAULT 'active', role TEXT NOT NULL DEFAULT 'user', last_seen_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY, username TEXT UNIQUE NOT NULL, email TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', role TEXT NOT NULL DEFAULT 'user', last_seen_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS profiles (user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, display_name TEXT NOT NULL, bio TEXT NOT NULL DEFAULT '', avatar_url TEXT, level INTEGER NOT NULL DEFAULT 1, experience INTEGER NOT NULL DEFAULT 0, privacy JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS coin_wallets (user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, balance INTEGER NOT NULL DEFAULT 0 CHECK (balance >= 0), created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS coin_transactions (id UUID PRIMARY KEY, user_id UUID NOT NULL REFERENCES users(id), type TEXT NOT NULL, amount INTEGER NOT NULL, balance_before INTEGER NOT NULL, balance_after INTEGER NOT NULL, reference_type TEXT, reference_id TEXT, description TEXT NOT NULL DEFAULT '', idempotency_key TEXT UNIQUE, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
@@ -32,33 +32,7 @@ CREATE TABLE IF NOT EXISTS game_predictions (id UUID PRIMARY KEY, user_id UUID R
 CREATE TABLE IF NOT EXISTS leaderboard_seasons (id UUID PRIMARY KEY, name TEXT NOT NULL, starts_at TIMESTAMPTZ NOT NULL, ends_at TIMESTAMPTZ NOT NULL, status TEXT NOT NULL DEFAULT 'active');
 CREATE TABLE IF NOT EXISTS notifications (id UUID PRIMARY KEY, user_id UUID REFERENCES users(id) ON DELETE CASCADE, type TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, read_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE TABLE IF NOT EXISTS audit_events (id UUID PRIMARY KEY, actor_id UUID REFERENCES users(id), action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
-CREATE TABLE IF NOT EXISTS password_reset_requests (
-  id UUID PRIMARY KEY,
-  user_id UUID REFERENCES users(id) ON DELETE SET NULL,
-  username TEXT NOT NULL,
-  phone_number TEXT NOT NULL,
-  email TEXT,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'completed')),
-  request_date TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  processed_by UUID REFERENCES users(id) ON DELETE SET NULL,
-  temporary_password_generated_at TIMESTAMPTZ
-);
-CREATE TABLE IF NOT EXISTS password_reset_rate_limits (
-  key_hash TEXT PRIMARY KEY,
-  window_started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  request_count INTEGER NOT NULL DEFAULT 0 CHECK (request_count >= 0),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
 CREATE INDEX IF NOT EXISTS messages_group_created_idx ON messages(group_id, created_at);
 CREATE INDEX IF NOT EXISTS voice_room_seats_expiry_idx ON voice_room_seats(expires_at);
 CREATE INDEX IF NOT EXISTS predictions_round_idx ON game_predictions(round_id);
 CREATE INDEX IF NOT EXISTS notifications_user_read_idx ON notifications(user_id, read_at);
-CREATE INDEX IF NOT EXISTS users_phone_verification_idx ON users(phone_verified, created_at DESC) WHERE phone_number IS NOT NULL;
-CREATE INDEX IF NOT EXISTS password_reset_requests_created_idx ON password_reset_requests(request_date DESC);
-CREATE INDEX IF NOT EXISTS password_reset_requests_status_created_idx ON password_reset_requests(status, request_date DESC);
-CREATE INDEX IF NOT EXISTS password_reset_rate_limits_updated_idx ON password_reset_rate_limits(updated_at);
-CREATE UNIQUE INDEX IF NOT EXISTS password_reset_requests_pending_identity_idx
-  ON password_reset_requests(lower(username), phone_number) WHERE status = 'pending';
-CREATE UNIQUE INDEX IF NOT EXISTS password_reset_requests_approved_user_idx
-  ON password_reset_requests(user_id) WHERE status = 'approved' AND user_id IS NOT NULL;

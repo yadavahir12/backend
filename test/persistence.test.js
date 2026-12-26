@@ -8,9 +8,6 @@ import {
   deleteMessage,
   createPrediction,
   createUser,
-  createPasswordResetRequest,
-  consumePasswordResetRateLimit,
-  changeTemporaryPassword,
   followUser,
   getAdminCoinsDashboard,
   getAdminCoinTransactions,
@@ -32,10 +29,6 @@ import {
   getPersistentLeaderboard,
   getUserById,
   getUserByLogin,
-  listPhoneVerificationUsers,
-  setTemporaryPassword,
-  setPhoneVerification,
-  updatePasswordResetRequestStatus,
   getWallet,
   getWalletTransactions,
   joinGroup,
@@ -134,7 +127,6 @@ test('creates a user, profile, and 120-Coin signup bonus atomically', async () =
     id: 'user-id',
     username: 'player',
     email: 'player@example.com',
-    phoneNumber: '+919876543210',
     passwordHash: '$2b$12$hashed',
     displayName: 'Player',
     bonusAmount: 999,
@@ -148,13 +140,12 @@ test('creates a user, profile, and 120-Coin signup bonus atomically', async () =
     role: 'user',
     status: 'active',
     displayName: 'Player',
-    mustChangePassword: false,
   })
   assert.equal(result.profile.userId, 'user-id')
   assert.equal(result.wallet.balance, 120)
   assert.deepEqual(database.calls.map(({ text }) => text), [
     'BEGIN',
-    'INSERT INTO users (id, username, email, phone_number, password_hash)\n       VALUES ($1, $2, $3, $4, $5)\n       RETURNING id, username, email, role, status',
+    'INSERT INTO users (id, username, email, password_hash)\n       VALUES ($1, $2, $3, $4)\n       RETURNING id, username, email, role, status',
     'INSERT INTO profiles (user_id, display_name)\n       VALUES ($1, $2)\n       RETURNING user_id, display_name, bio, avatar_url, level, experience, privacy, created_at, updated_at',
     'INSERT INTO coin_wallets (user_id, balance)\n       VALUES ($1, 120)\n       RETURNING user_id, balance, created_at, updated_at',
     `INSERT INTO coin_transactions
@@ -162,7 +153,7 @@ test('creates a user, profile, and 120-Coin signup bonus atomically', async () =
        VALUES ($1, $2, 'SIGNUP_BONUS', 120, 0, 120, 'signup', $3, 'Signup bonus', $4)`,
     'COMMIT',
   ])
-  assert.deepEqual(database.calls[1].values, ['user-id', 'player', 'player@example.com', '+919876543210', '$2b$12$hashed'])
+  assert.deepEqual(database.calls[1].values, ['user-id', 'player', 'player@example.com', '$2b$12$hashed'])
   assert.deepEqual(database.calls[4].values.slice(1), ['user-id', 'user-id', 'signup-bonus:user-id'])
   assert.equal(database.calls.filter(({ text }) => text.startsWith('INSERT INTO coin_transactions')).length, 1)
   assert.equal(database.released, true)
@@ -223,7 +214,7 @@ test('rolls back all related account inserts when profile creation fails', async
 })
 
 test('looks up login names and authenticated users with parameterized SQL', async () => {
-  const user = { id: 'user-id', username: 'player', email: 'player@example.com', role: 'user', status: 'active', display_name: 'Player', password_hash: '$2b$12$hashed', must_change_password: false, auth_token_version: 0 }
+  const user = { id: 'user-id', username: 'player', email: 'player@example.com', role: 'user', status: 'active', display_name: 'Player', password_hash: '$2b$12$hashed' }
   const database = createFakePool([user, user])
 
   assert.equal((await getUserByLogin('  PLAYER@EXAMPLE.COM  ', database)).id, 'user-id')
@@ -238,109 +229,26 @@ test('looks up login names and authenticated users with parameterized SQL', asyn
     role: 'user',
     status: 'active',
     displayName: 'Player',
-    mustChangePassword: false,
-    sessionVersion: 0,
   })
   assert.deepEqual(database.calls[1].values, ['user-id'])
-})
-
-test('creates reset requests with normalized identity keys and suppresses duplicate pending inserts', async () => {
-  const database = createFakePool([{ id: 'request-id' }])
-  const created = await createPasswordResetRequest({
-    username: 'Player',
-    phoneNumber: '+919876543210',
-    email: null,
-  }, database)
-
-  assert.equal(created.duplicate, false)
-  assert.match(database.calls[0].text, /lower\(username\) = lower\(\$2\)/)
-  assert.match(database.calls[0].text, /phone_number = \$3\s+AND phone_verified = true/)
-  assert.match(database.calls[0].text, /ON CONFLICT \(lower\(username\), phone_number\) WHERE status = 'pending'[\s\S]*password_reset_requests\.user_id IS NULL[\s\S]*EXCLUDED\.user_id IS NOT NULL/)
-  assert.deepEqual(database.calls[0].values.slice(1), ['Player', '+919876543210', null])
-
-  const duplicateDatabase = createFakePool([])
-  const duplicate = await createPasswordResetRequest({
-    username: 'Player',
-    phoneNumber: '+919876543210',
-    email: null,
-  }, duplicateDatabase)
-  assert.equal(duplicate.duplicate, true)
-})
-
-test('rate limits reset-request callers by hashed key and expire old counters', async () => {
-  const database = createFakePool([{}, { request_count: 6, retry_after_seconds: 540 }])
-  const result = await consumePasswordResetRateLimit('hashed-client-key', database)
-
-  assert.equal(result.allowed, false)
-  assert.equal(result.retryAfterSeconds, 540)
-  assert.match(database.calls[0].text, /updated_at < now\(\) - interval '24 hours'/)
-  assert.match(database.calls[1].text, /window_started_at <= now\(\) - interval '15 minutes'/)
-  assert.deepEqual(database.calls[1].values, ['hashed-client-key'])
-})
-
-test('admin status and temporary-password persistence use locked transactions and only accept valid transitions', async () => {
-  const requestId = 'request-id'
-  const adminId = 'admin-id'
-  const statusDatabase = createFakePool([
-    { status: 'pending', user_id: 'user-id', phone_number: '+919876543210' },
-    { phone_number: '+919876543210', phone_verified: true },
-    {},
-    {},
-    { id: requestId, user_id: 'user-id', username: 'player', phone_number: '+919876543210', status: 'approved', account_found: true, phone_matches: true },
-  ])
-  const status = await updatePasswordResetRequestStatus(requestId, 'approved', adminId, statusDatabase)
-  assert.equal(status.status, 'approved')
-  assert.match(statusDatabase.calls[1].text, /FROM password_reset_requests pr/)
-  assert.match(statusDatabase.calls[2].text, /phone_verified FROM users WHERE id = \$1 FOR UPDATE/)
-  assert.equal(statusDatabase.calls.at(-1).text, 'COMMIT')
-
-  const invalidDatabase = createFakePool([{ status: 'completed' }])
-  await assert.rejects(
-    () => updatePasswordResetRequestStatus(requestId, 'approved', adminId, invalidDatabase),
-    { code: 'INVALID_STATUS_TRANSITION' },
-  )
-  assert.equal(invalidDatabase.calls.at(-1).text, 'ROLLBACK')
-
-  const passwordHash = '$2b$12$stored-hash'
-  const passwordDatabase = createFakePool([
-    { user_id: 'user-id', phone_number: '+919876543210', status: 'approved', temporary_password_generated_at: null },
-    { phone_number: '+919876543210', phone_verified: true },
-    { auth_token_version: 1 },
-    {},
-    {},
-  ])
-  const result = await setTemporaryPassword(requestId, passwordHash, adminId, passwordDatabase)
-  assert.equal(result.sessionVersion, 1)
-  assert.deepEqual(passwordDatabase.calls[3].values, ['user-id', passwordHash])
-  assert.equal(passwordDatabase.calls[3].text.includes('must_change_password = true'), true)
-  assert.equal(passwordDatabase.calls.at(-1).text, 'COMMIT')
-
-  const changeDatabase = createFakePool([{ auth_token_version: 2 }, {}, {}])
-  await changeTemporaryPassword('user-id', 'old-hash', 'new-hash', changeDatabase)
-  assert.deepEqual(changeDatabase.calls[1].values, ['user-id', 'old-hash', 'new-hash'])
-  assert.equal(changeDatabase.calls[1].text.includes('auth_token_version = auth_token_version + 1'), true)
-  assert.equal(changeDatabase.calls.at(-1).text, 'COMMIT')
 })
 
 test('updates username and profile fields in one parameterized transaction', async () => {
   const avatarUrl = 'data:image/jpeg;base64,/9j/AA=='
   const database = createFakePool([
     { id: 'user-id', username: 'player', email: 'player@example.com', role: 'user', status: 'active', display_name: 'Player' },
-    { id: 'user-id', username: 'new-player', email: 'player@example.com', role: 'user', status: 'active', phone_number: '+919876543210', phone_verified: false },
+    { id: 'user-id', username: 'new-player', email: 'player@example.com', role: 'user', status: 'active' },
     { user_id: 'user-id', display_name: 'New Name', bio: 'Updated bio', avatar_url: avatarUrl, level: 1, experience: 0, privacy: {} },
   ])
 
-  const result = await updateProfile('user-id', { username: 'new-player', displayName: 'New Name', bio: 'Updated bio', avatarUrl, phoneNumber: '+919876543210' }, database)
+  const result = await updateProfile('user-id', { username: 'new-player', displayName: 'New Name', bio: 'Updated bio', avatarUrl }, database)
 
   assert.equal(result.user.username, 'new-player')
   assert.equal(result.profile.displayName, 'New Name')
   assert.equal(result.profile.bio, 'Updated bio')
   assert.equal(result.profile.avatarUrl, avatarUrl)
-  assert.equal(result.user.phoneNumber, '+919876543210')
-  assert.equal(result.user.phoneVerified, false)
   assert.match(database.calls[2].text, /username = COALESCE\(\$2, username\)/)
-  assert.match(database.calls[2].text, /phone_verified = CASE[\s\S]*phone_number IS DISTINCT FROM \$4::text THEN false/)
-  assert.deepEqual(database.calls[2].values, ['user-id', 'new-player', true, '+919876543210'])
+  assert.deepEqual(database.calls[2].values, ['user-id', 'new-player'])
   assert.match(database.calls[3].text, /avatar_url = CASE WHEN \$4::boolean THEN \$5::text ELSE avatar_url END/)
   assert.deepEqual(database.calls[3].values, ['user-id', 'New Name', 'Updated bio', true, avatarUrl])
   assert.equal(database.calls.at(-1).text, 'COMMIT')
@@ -357,35 +265,8 @@ test('preserves the existing photo when updating other profile fields', async ()
   const result = await updateProfile('user-id', { displayName: 'Updated Name' }, database)
 
   assert.equal(result.profile.avatarUrl, avatarUrl)
-  assert.deepEqual(database.calls[2].values, ['user-id', null, false, null])
+  assert.deepEqual(database.calls[2].values, ['user-id', null])
   assert.deepEqual(database.calls[3].values, ['user-id', 'Updated Name', null, false, null])
-})
-
-test('lists phone numbers for verification and audits admin verification changes', async () => {
-  const listDatabase = createFakePool([{
-    id: 'user-id',
-    username: 'player',
-    display_name: 'Player',
-    phone_number: '+919876543210',
-    phone_verified: false,
-    created_at: 'created',
-    total: 1,
-  }])
-  const list = await listPhoneVerificationUsers({ verified: false, search: 'player', limit: 20, offset: 0 }, listDatabase)
-  assert.equal(list.total, 1)
-  assert.equal(list.items[0].phoneVerified, false)
-  assert.match(listDatabase.calls[0].text, /u\.phone_verified = \$1/)
-
-  const verifyDatabase = createFakePool([
-    { id: 'user-id', username: 'player', display_name: 'Player', phone_number: '+919876543210', phone_verified: false, created_at: 'created' },
-    { phone_verified: true },
-    {},
-  ])
-  const verified = await setPhoneVerification('user-id', true, 'admin-id', verifyDatabase)
-  assert.equal(verified.phoneVerified, true)
-  assert.equal(verifyDatabase.calls[2].values[1], true)
-  assert.equal(verifyDatabase.calls[3].values[2], 'phone.verified')
-  assert.equal(verifyDatabase.calls.at(-1).text, 'COMMIT')
 })
 
 test('reads wallet balance and mapped transaction history from Postgres', async () => {

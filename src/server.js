@@ -8,13 +8,9 @@ import { createHmac, randomUUID } from 'node:crypto'
 import { config, demoMode, pool, state } from './db.js'
 import { GAME_COLORS, compareTotalWins, generateFairGameResult, rankCoinBalances } from './gameRules.js'
 import { matchesOwnerEmail } from './ownerAccess.js'
-import { createAuthGuards, isSessionVersionCurrent } from './authGuards.js'
 import { countOnlineGroupMembers } from './groupPresenceRules.js'
 import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive, pruneSpeakingUsers, removeSpeakingUser } from './voiceRoomRules.js'
 import { isValidProfileAvatarDataUrl, MAX_PROFILE_AVATAR_BYTES } from './profileAvatar.js'
-import { normalizePhoneNumber } from './passwordResetRules.js'
-import { registerPasswordResetRoutes } from './passwordResetRoutes.js'
-import { registerPhoneVerificationRoutes } from './phoneVerificationRoutes.js'
 import {
   createUser,
   createPrediction as createPersistentPrediction,
@@ -59,9 +55,7 @@ import {
   getProfileByUsername,
   getUserById,
   getUserByLogin,
-  listPhoneVerificationUsers,
   mapUser,
-  setPhoneVerification,
   unfollowUser as unfollowPersistentUser,
   updateProfile,
 } from './persistence.js'
@@ -92,15 +86,10 @@ pool?.on('error', (error) => {
 
 const now = () => new Date().toISOString()
 const isUuid = (value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
-const publicUser = (user) => ({ id: user.id, username: user.username, email: user.email, role: user.role, status: user.status, displayName: user.displayName, mustChangePassword: Boolean(user.mustChangePassword ?? user.must_change_password) })
+const publicUser = (user) => ({ id: user.id, username: user.username, email: user.email, role: user.role, status: user.status, displayName: user.displayName })
 const demoPlayer = { name: 'Alex Morgan', username: '@alexm', coins: 1250, level: 18, currentXp: 720, wins: 142, gamesPlayed: 180 }
-function revokeUserSessions(userId) {
-  for (const socket of io.sockets.sockets.values()) {
-    if (socket.user?.sub === userId) socket.disconnect(true)
-  }
-}
-function issueToken(user, sessionVersion = user.sessionVersion ?? user.auth_token_version ?? 0) {
-  return jwt.sign({ sub: user.id, role: user.role, ver: Number(sessionVersion) }, config.JWT_SECRET, { expiresIn: '7d' })
+function issueToken(user) {
+  return jwt.sign({ sub: user.id, role: user.role }, config.JWT_SECRET, { expiresIn: '7d' })
 }
 function getRequestToken(request) {
   const authorization = request.headers.authorization
@@ -122,19 +111,34 @@ async function currentUser(request) {
   const user = !demoMode
     ? await getUserById(claims.sub)
     : state.users.find((item) => item.id === claims.sub) || null
-  if (user && !isSessionVersionCurrent(claims, user)) {
-    return { error: 'INVALID_TOKEN' }
-  }
   return user ? { user } : { error: 'INVALID_TOKEN' }
 }
-const { requireAuth, requirePasswordChangeAuth, requireOwnerAdmin } = createAuthGuards({
-  currentUser,
-  ownerEmail: config.OWNER_EMAIL,
-})
+async function requireAuth(request, reply) {
+  const authentication = await currentUser(request)
+  if (!authentication.user) {
+    const messages = {
+      AUTH_REQUIRED: 'Authentication required',
+      TOKEN_EXPIRED: 'Your session has expired. Please sign in again.',
+      INVALID_TOKEN: 'Your session is invalid. Please sign in again.',
+    }
+    return reply.code(401).send({
+      success: false,
+      error: { code: authentication.error, message: messages[authentication.error] },
+    })
+  }
+  request.user = authentication.user
+}
+async function requireOwnerAdmin(request, reply) {
+  await requireAuth(request, reply)
+  if (reply.sent) return
+  if (!matchesOwnerEmail(request.user.email, config.OWNER_EMAIL)) {
+    return reply.code(403).send({ success: false, error: { code: 'FORBIDDEN', message: 'Owner access required' } })
+  }
+}
 function seed() {
   if (state.users.length) return
   const id = 'demo-user-alex'
-  const user = { id, username: demoPlayer.username, email: 'alex@example.com', phoneNumber: '+15555550100', phoneVerified: false, passwordHash: bcrypt.hashSync('demo-password', 10), role: 'user', status: 'active', mustChangePassword: false, sessionVersion: 0, displayName: demoPlayer.name, wins: demoPlayer.wins, gamesPlayed: demoPlayer.gamesPlayed, createdAt: now() }
+  const user = { id, username: demoPlayer.username, email: 'alex@example.com', passwordHash: bcrypt.hashSync('demo-password', 10), role: 'user', status: 'active', displayName: demoPlayer.name, wins: demoPlayer.wins, gamesPlayed: demoPlayer.gamesPlayed, createdAt: now() }
   state.users.push(user)
   state.profiles.push({ userId: id, displayName: demoPlayer.name, bio: '', avatarUrl: null, level: demoPlayer.level, experience: demoPlayer.currentXp })
   state.wallets.push({ userId: id, balance: demoPlayer.coins })
@@ -421,11 +425,10 @@ app.get('/ready', async (request, reply) => {
   }
 })
 app.post('/api/auth/register', async (request, reply) => {
-  const { username, email, phoneNumber, password, displayName = username } = request.body || {}
-  const normalizedPhoneNumber = normalizePhoneNumber(phoneNumber)
+  const { username, email, password, displayName = username } = request.body || {}
   if (typeof username !== 'string' || typeof email !== 'string' || typeof password !== 'string'
-    || !username.trim() || !email.trim() || !normalizedPhoneNumber || password.length < 8) {
-    return reply.code(400).send({ success: false, error: { code: 'INVALID_INPUT', message: 'Username, email, a valid phone number, and an 8-character password are required' } })
+    || !username.trim() || !email.trim() || password.length < 8) {
+    return reply.code(400).send({ success: false, error: { code: 'INVALID_INPUT', message: 'Username, email, and an 8-character password are required' } })
   }
   const normalizedUsername = username.trim()
   const normalizedEmail = email.trim().toLowerCase()
@@ -436,7 +439,6 @@ app.post('/api/auth/register', async (request, reply) => {
       const created = await createUser({
         username: normalizedUsername,
         email: normalizedEmail,
-        phoneNumber: normalizedPhoneNumber,
         passwordHash,
         displayName: normalizedDisplayName || normalizedUsername,
       })
@@ -447,7 +449,7 @@ app.post('/api/auth/register', async (request, reply) => {
     }
   }
   if (state.users.some((user) => user.username === username || user.email === email)) return reply.code(409).send({ success: false, error: { code: 'DUPLICATE_USER', message: 'Username or email already exists' } })
-  const user = { id: randomUUID(), username: normalizedUsername, email: normalizedEmail, phoneNumber: normalizedPhoneNumber, phoneVerified: false, passwordHash, role: 'user', status: 'active', mustChangePassword: false, sessionVersion: 0, displayName: normalizedDisplayName || normalizedUsername, wins: 0, gamesPlayed: 0, createdAt: now() }
+  const user = { id: randomUUID(), username: normalizedUsername, email: normalizedEmail, passwordHash, role: 'user', status: 'active', displayName: normalizedDisplayName || normalizedUsername, wins: 0, gamesPlayed: 0, createdAt: now() }
   state.users.push(user); state.profiles.push({ userId: user.id, displayName: user.displayName, bio: '', avatarUrl: null, level: 1, experience: 0 }); state.wallets.push({ userId: user.id, balance: 0 })
   return reply.code(201).send({ success: true, data: { user: publicUser(user), token: issueToken(user) } })
 })
@@ -461,21 +463,9 @@ app.post('/api/auth/login', async (request, reply) => {
   if (!user || !(await bcrypt.compare(password, passwordHash || ''))) return reply.code(401).send({ success: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid credentials' } })
   if (user.status !== 'active') return reply.code(403).send({ success: false, error: { code: 'ACCOUNT_DISABLED', message: 'Account is not active' } })
   const responseUser = demoMode ? publicUser(user) : mapUser(user)
-  return { success: true, data: { user: responseUser, token: issueToken(responseUser, user.sessionVersion ?? user.auth_token_version ?? 0) } }
+  return { success: true, data: { user: responseUser, token: issueToken(responseUser) } }
 })
 app.post('/api/auth/logout', async (request, reply) => { reply.clearCookie('session', { path: '/' }); return { success: true, data: null } })
-registerPasswordResetRoutes(app, {
-  database: pool,
-  jwtSecret: config.JWT_SECRET,
-  requireOwnerAdmin,
-  requirePasswordChangeAuth,
-  revokeUserSessions,
-})
-registerPhoneVerificationRoutes(app, {
-  database: pool,
-  requireOwnerAdmin,
-  store: { listPhoneVerificationUsers, setPhoneVerification },
-})
 app.get('/api/users/me', { preHandler: requireAuth }, async (request) => ({
   success: true,
   data: { ...publicUser(request.user), isOwnerAdmin: matchesOwnerEmail(request.user.email, config.OWNER_EMAIL) },
@@ -483,15 +473,7 @@ app.get('/api/users/me', { preHandler: requireAuth }, async (request) => ({
 app.get('/api/users/me/profile', { preHandler: requireAuth }, async (request) => ({
   success: true,
   data: demoMode
-    ? {
-      user: {
-        ...publicUser(request.user),
-        phoneNumber: request.user.phoneNumber || null,
-        phoneVerified: Boolean(request.user.phoneVerified),
-      },
-      profile: state.profiles.find((item) => item.userId === request.user.id),
-      wallet: state.wallets.find((item) => item.userId === request.user.id),
-    }
+    ? { user: publicUser(request.user), profile: state.profiles.find((item) => item.userId === request.user.id), wallet: state.wallets.find((item) => item.userId === request.user.id) }
     : await getMyProfile(request.user.id),
 }))
 app.get('/api/users/:username/profile', async (request, reply) => {
@@ -521,18 +503,7 @@ app.get('/api/users/:username/profile', async (request, reply) => {
   }
 })
 app.patch('/api/users/me', { preHandler: requireAuth }, async (request, reply) => {
-  const { displayName, username, bio, avatarUrl, phoneNumber } = request.body || {}
-  const includesPhoneNumber = Object.hasOwn(request.body || {}, 'phoneNumber')
-  const isEmptyPhoneNumber = phoneNumber === null || (typeof phoneNumber === 'string' && !phoneNumber.trim())
-  const normalizedPhoneNumber = includesPhoneNumber && !isEmptyPhoneNumber
-    ? normalizePhoneNumber(phoneNumber)
-    : includesPhoneNumber ? null : undefined
-  if (includesPhoneNumber && !isEmptyPhoneNumber && !normalizedPhoneNumber) {
-    return reply.code(400).send({
-      success: false,
-      error: { code: 'INVALID_PHONE_NUMBER', message: 'Enter a valid phone number in international format, such as +919876543210' },
-    })
-  }
+  const { displayName, username, bio, avatarUrl } = request.body || {}
   if (avatarUrl !== undefined && !isValidProfileAvatarDataUrl(avatarUrl)) {
     return reply.code(400).send({
       success: false,
@@ -544,7 +515,7 @@ app.patch('/api/users/me', { preHandler: requireAuth }, async (request, reply) =
   }
   if (!demoMode) {
     try {
-      const updated = await updateProfile(request.user.id, { displayName, username, bio, avatarUrl, phoneNumber: normalizedPhoneNumber })
+      const updated = await updateProfile(request.user.id, { displayName, username, bio, avatarUrl })
       if (!updated) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'User not found' } })
       if (avatarUrl !== undefined) io.emit('profile.avatar.updated', { userId: request.user.id, avatarUrl: updated.profile.avatarUrl })
       return { success: true, data: updated }
@@ -555,25 +526,11 @@ app.patch('/api/users/me', { preHandler: requireAuth }, async (request, reply) =
   }
   if (displayName) request.user.displayName = displayName.trim()
   if (username) request.user.username = username.trim()
-  if (includesPhoneNumber) {
-    if (request.user.phoneNumber !== normalizedPhoneNumber) request.user.phoneVerified = false
-    request.user.phoneNumber = normalizedPhoneNumber
-  }
   const profile = state.profiles.find((item) => item.userId === request.user.id)
   if (bio !== undefined) profile.bio = String(bio)
   if (avatarUrl !== undefined) profile.avatarUrl = avatarUrl
   profile.displayName = request.user.displayName
-  return {
-    success: true,
-    data: {
-      user: {
-        ...publicUser(request.user),
-        phoneNumber: request.user.phoneNumber || null,
-        phoneVerified: Boolean(request.user.phoneVerified),
-      },
-      profile,
-    },
-  }
+  return { success: true, data: { user: publicUser(request.user), profile } }
 })
 app.post('/api/users/:id/follow', { preHandler: requireAuth }, async (request, reply) => {
   if (String(request.user.id).toLowerCase() === String(request.params.id).toLowerCase()) return reply.code(400).send({ success: false, error: { code: 'INVALID_FOLLOW', message: 'You cannot follow yourself' } })
@@ -1245,7 +1202,7 @@ io.use(async (socket, next) => {
     const user = demoMode
       ? state.users.find((item) => item.id === claims.sub)
       : await getUserById(claims.sub)
-    if (!user || user.status !== 'active' || user.mustChangePassword || !isSessionVersionCurrent(claims, user)) {
+    if (!user || user.status !== 'active') {
       throw new Error('Unauthorized')
     }
     socket.user = { sub: user.id, email: user.email, username: user.username, displayName: user.displayName }
