@@ -198,6 +198,13 @@ test('login normalizes username/email, preserves credential checks, and CORS cov
     assert.equal(invalidRegistration.status, 400)
     assert.equal(invalidRegistration.headers.get('access-control-allow-origin'), origin)
 
+    const missingPhoneRegistration = await apiRequest(backend.baseUrl, '/api/auth/register', {
+      origin,
+      method: 'POST',
+      body: { username: 'missing-phone', email: 'missing@example.com', password: 'valid-test-password' },
+    })
+    assert.equal(missingPhoneRegistration.status, 400)
+
     const invalid = await apiRequest(backend.baseUrl, '/api/auth/login', {
       origin,
       method: 'POST',
@@ -224,10 +231,36 @@ test('login normalizes username/email, preserves credential checks, and CORS cov
     const registration = await apiRequest(backend.baseUrl, '/api/auth/register', {
       origin,
       method: 'POST',
-      body: { username: '  new-login-test  ', email: ' NewLoginTest@Example.com ', password: 'valid-test-password' },
+      body: { username: '  new-login-test  ', email: ' NewLoginTest@Example.com ', phoneNumber: '+14155550123', password: 'valid-test-password' },
     })
     assert.equal(registration.status, 201)
     assert.equal(registration.headers.get('access-control-allow-origin'), origin)
+    const ownProfile = await apiRequest(backend.baseUrl, '/api/users/me/profile', {
+      origin,
+      token: registration.body.data.token,
+    })
+    assert.equal(ownProfile.body.data.user.phoneNumber, '+14155550123')
+    assert.equal(ownProfile.body.data.user.phoneVerified, false)
+    assert.equal('phoneNumber' in registration.body.data.user, false)
+
+    const invalidPhoneUpdate = await apiRequest(backend.baseUrl, '/api/users/me', {
+      origin,
+      token: registration.body.data.token,
+      method: 'PATCH',
+      body: { phoneNumber: 'not-a-number' },
+    })
+    assert.equal(invalidPhoneUpdate.status, 400)
+    assert.equal(invalidPhoneUpdate.body.error.code, 'INVALID_PHONE_NUMBER')
+
+    const updatedPhone = await apiRequest(backend.baseUrl, '/api/users/me', {
+      origin,
+      token: registration.body.data.token,
+      method: 'PATCH',
+      body: { phoneNumber: ' +1 (415) 555-0199 ' },
+    })
+    assert.equal(updatedPhone.status, 200)
+    assert.equal(updatedPhone.body.data.user.phoneNumber, '+14155550199')
+    assert.equal(updatedPhone.body.data.user.phoneVerified, false)
 
     const forbidden = await apiRequest(backend.baseUrl, '/api/admin/stats', {
       origin,
@@ -288,7 +321,7 @@ test('owner status and admin APIs use the authenticated account email', async ()
     const ownerToken = ownerLogin.body.data.token
     const regularRegistration = await apiRequest(backend.baseUrl, '/api/auth/register', {
       method: 'POST',
-      body: { username: 'regular-test', email: 'regular@example.com', password: 'regular-test-password' },
+      body: { username: 'regular-test', email: 'regular@example.com', phoneNumber: '+14155550123', password: 'regular-test-password' },
     })
     assert.equal(regularRegistration.status, 201)
     const regularToken = regularRegistration.body.data.token
@@ -304,6 +337,12 @@ test('owner status and admin APIs use the authenticated account email', async ()
 
     assert.equal((await apiRequest(backend.baseUrl, '/api/admin/stats')).status, 401)
     assert.equal((await apiRequest(backend.baseUrl, '/api/admin/stats', { token: regularToken })).status, 403)
+    assert.equal((await apiRequest(backend.baseUrl, '/api/admin/password-requests')).status, 401)
+    assert.equal((await apiRequest(backend.baseUrl, '/api/admin/password-requests', { token: regularToken })).status, 403)
+    assert.equal((await apiRequest(backend.baseUrl, '/api/admin/password-requests', { token: ownerToken })).status, 503)
+    assert.equal((await apiRequest(backend.baseUrl, '/api/admin/phone-verifications')).status, 401)
+    assert.equal((await apiRequest(backend.baseUrl, '/api/admin/phone-verifications', { token: regularToken })).status, 403)
+    assert.equal((await apiRequest(backend.baseUrl, '/api/admin/phone-verifications', { token: ownerToken })).status, 503)
     assert.equal((await apiRequest(backend.baseUrl, '/api/admin/wallet-adjustments', {
       token: regularToken,
       method: 'POST',
@@ -385,7 +424,7 @@ test('owner coin APIs search users and atomically credit, debit, and list transa
     const ownerToken = ownerLogin.body.data.token
     const registration = await apiRequest(backend.baseUrl, '/api/auth/register', {
       method: 'POST',
-      body: { username: 'coins-target', email: 'coins-target@example.com', password: 'coins-target-password', displayName: 'Coins Target' },
+      body: { username: 'coins-target', email: 'coins-target@example.com', phoneNumber: '+14155550124', password: 'coins-target-password', displayName: 'Coins Target' },
     })
     const targetToken = registration.body.data.token
     const targetId = registration.body.data.user.id
@@ -552,7 +591,7 @@ test('an empty OWNER_EMAIL denies owner status and admin API access', async () =
   try {
     const registration = await apiRequest(backend.baseUrl, '/api/auth/register', {
       method: 'POST',
-      body: { username: 'owner-test', email: 'owner@example.com', password: 'owner-test-password' },
+      body: { username: 'owner-test', email: 'owner@example.com', phoneNumber: '+14155550125', password: 'owner-test-password' },
     })
     assert.equal(registration.status, 201)
     const token = registration.body.data.token
@@ -592,7 +631,7 @@ test('game results require authentication, belong to the requesting player, and 
 
     const otherRegistration = await apiRequest(backend.baseUrl, '/api/auth/register', {
       method: 'POST',
-      body: { username: 'other-player', email: 'other@example.com', password: 'other-test-password' },
+      body: { username: 'other-player', email: 'other@example.com', phoneNumber: '+14155550126', password: 'other-test-password' },
     })
     assert.equal(otherRegistration.status, 201)
     assert.equal((await apiRequest(backend.baseUrl, path, { token: otherRegistration.body.data.token })).status, 404)

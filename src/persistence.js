@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { pool, withTransaction } from './db.js'
 import { generateFairGameResult } from './gameRules.js'
+import { canTransitionPasswordResetRequest } from './passwordResetRules.js'
 
 export function mapUser(row) {
   if (!row) return null
@@ -11,6 +12,24 @@ export function mapUser(row) {
     role: row.role,
     status: row.status,
     displayName: row.display_name ?? row.displayName,
+    mustChangePassword: Boolean(row.must_change_password ?? row.mustChangePassword),
+  }
+}
+
+function mapPasswordResetRequest(row) {
+  if (!row) return null
+  return {
+    id: row.id,
+    userId: row.user_id ?? row.userId ?? null,
+    username: row.username,
+    phoneNumber: row.phone_number ?? row.phoneNumber,
+    email: row.email ?? null,
+    status: row.status,
+    requestDate: row.request_date ?? row.requestDate,
+    updatedAt: row.updated_at ?? row.updatedAt,
+    accountFound: Boolean(row.account_found ?? row.accountFound),
+    phoneMatches: Boolean(row.phone_matches ?? row.phoneMatches),
+    temporaryPasswordGeneratedAt: row.temporary_password_generated_at ?? row.temporaryPasswordGeneratedAt ?? null,
   }
 }
 
@@ -145,13 +164,13 @@ export function mapNotification(row) {
   }
 }
 
-export async function createUser({ id = randomUUID(), username, email, passwordHash, displayName }, database = pool) {
+export async function createUser({ id = randomUUID(), username, email, phoneNumber, passwordHash, displayName }, database = pool) {
   return withTransaction(async (client) => {
     const inserted = await client.query(
-      `INSERT INTO users (id, username, email, password_hash)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO users (id, username, email, phone_number, password_hash)
+       VALUES ($1, $2, $3, $4, $5)
        RETURNING id, username, email, role, status`,
-      [id, username, email, passwordHash],
+      [id, username, email, phoneNumber, passwordHash],
     )
     const user = inserted.rows[0]
     const profile = await client.query(
@@ -184,6 +203,7 @@ export async function getUserByLogin(login, database = pool) {
   const identifier = String(login || '').trim()
   const result = await database.query(
     `SELECT u.id, u.username, u.email, u.password_hash, u.role, u.status,
+            u.must_change_password, u.auth_token_version,
             p.display_name
      FROM users u
      LEFT JOIN profiles p ON p.user_id = u.id
@@ -196,19 +216,274 @@ export async function getUserByLogin(login, database = pool) {
 
 export async function getUserById(userId, database = pool) {
   const result = await database.query(
-    `SELECT u.id, u.username, u.email, u.role, u.status, p.display_name
+    `SELECT u.id, u.username, u.email, u.role, u.status, u.must_change_password,
+            u.auth_token_version, p.display_name
      FROM users u
      LEFT JOIN profiles p ON p.user_id = u.id
      WHERE u.id = $1`,
     [userId],
   )
-  return mapUser(result.rows[0])
+  const row = result.rows[0]
+  if (!row) return null
+  const user = mapUser(row)
+  const sessionVersion = Number(row.auth_token_version)
+  return user ? { ...user, sessionVersion: Number.isInteger(sessionVersion) ? sessionVersion : 0 } : null
+}
+
+export async function consumePasswordResetRateLimit(keyHash, database = pool) {
+  await database.query(
+    `DELETE FROM password_reset_rate_limits
+     WHERE updated_at < now() - interval '24 hours'`,
+  )
+  const result = await database.query(
+    `INSERT INTO password_reset_rate_limits (key_hash, window_started_at, request_count, updated_at)
+     VALUES ($1, now(), 1, now())
+     ON CONFLICT (key_hash) DO UPDATE SET
+       request_count = CASE
+         WHEN password_reset_rate_limits.window_started_at <= now() - interval '15 minutes' THEN 1
+         ELSE password_reset_rate_limits.request_count + 1
+       END,
+       window_started_at = CASE
+         WHEN password_reset_rate_limits.window_started_at <= now() - interval '15 minutes' THEN now()
+         ELSE password_reset_rate_limits.window_started_at
+       END,
+       updated_at = now()
+     RETURNING request_count,
+       GREATEST(1, CEIL(EXTRACT(EPOCH FROM (window_started_at + interval '15 minutes' - now()))))::int AS retry_after_seconds`,
+    [keyHash],
+  )
+  const row = result.rows[0]
+  return {
+    allowed: Number(row.request_count) <= 5,
+    retryAfterSeconds: Number(row.retry_after_seconds),
+  }
+}
+
+export async function createPasswordResetRequest({ username, phoneNumber, email }, database = pool) {
+  const result = await database.query(
+    `INSERT INTO password_reset_requests (id, user_id, username, phone_number, email)
+     VALUES (
+       $1,
+       (SELECT id FROM users
+        WHERE lower(username) = lower($2)
+          AND phone_number = $3
+          AND phone_verified = true
+        LIMIT 1),
+       $2, $3, $4
+     )
+     ON CONFLICT (lower(username), phone_number) WHERE status = 'pending'
+     DO UPDATE SET user_id = EXCLUDED.user_id, updated_at = now()
+       WHERE password_reset_requests.user_id IS NULL
+         AND EXCLUDED.user_id IS NOT NULL
+     RETURNING id`,
+    [randomUUID(), username, phoneNumber, email],
+  )
+  return { duplicate: result.rows.length === 0 }
+}
+
+export async function listPasswordResetRequests({ status = null, limit = 50, offset = 0 } = {}, database = pool) {
+  const result = await database.query(
+    `SELECT pr.id, pr.user_id, pr.username, pr.phone_number, pr.email, pr.status,
+            pr.request_date, pr.updated_at, pr.temporary_password_generated_at,
+            (u.id IS NOT NULL) AS account_found,
+            (u.phone_verified AND u.phone_number = pr.phone_number) AS phone_matches,
+            count(*) OVER()::int AS total
+     FROM password_reset_requests pr
+     LEFT JOIN users u ON u.id = pr.user_id
+     WHERE ($1::text IS NULL OR pr.status = $1)
+     ORDER BY pr.request_date DESC
+     LIMIT $2 OFFSET $3`,
+    [status, limit, offset],
+  )
+  return {
+    items: result.rows.map(mapPasswordResetRequest),
+    total: Number(result.rows[0]?.total || 0),
+  }
+}
+
+export async function getPasswordResetRequest(requestId, database = pool) {
+  const result = await database.query(
+    `SELECT pr.id, pr.user_id, pr.username, pr.phone_number, pr.email, pr.status,
+            pr.request_date, pr.updated_at, pr.temporary_password_generated_at,
+            (u.id IS NOT NULL) AS account_found,
+            (u.phone_verified AND u.phone_number = pr.phone_number) AS phone_matches
+     FROM password_reset_requests pr
+     LEFT JOIN users u ON u.id = pr.user_id
+     WHERE pr.id = $1`,
+    [requestId],
+  )
+  return mapPasswordResetRequest(result.rows[0])
+}
+
+export async function updatePasswordResetRequestStatus(requestId, status, adminId, database = pool) {
+  return withTransaction(async (client) => {
+    const current = await client.query(
+      `SELECT pr.status, pr.user_id, pr.phone_number
+       FROM password_reset_requests pr
+       WHERE pr.id = $1
+       FOR UPDATE`,
+      [requestId],
+    )
+    if (!current.rows[0]) return null
+    const { status: from, user_id: userId, phone_number: phoneNumber } = current.rows[0]
+    if (!canTransitionPasswordResetRequest(from, status)) {
+      const error = new Error('INVALID_STATUS_TRANSITION')
+      error.code = 'INVALID_STATUS_TRANSITION'
+      throw error
+    }
+    if (status === 'approved') {
+      const eligibleUser = userId
+        ? await client.query(
+          'SELECT phone_number, phone_verified FROM users WHERE id = $1 FOR UPDATE',
+          [userId],
+        )
+        : { rows: [] }
+      const user = eligibleUser.rows[0]
+      if (!user || !user.phone_verified || user.phone_number !== phoneNumber) {
+        const error = new Error('PHONE_NOT_VERIFIED')
+        error.code = 'PHONE_NOT_VERIFIED'
+        throw error
+      }
+    }
+    await client.query(
+      `UPDATE password_reset_requests
+       SET status = $2, processed_by = $3, updated_at = now()
+       WHERE id = $1`,
+      [requestId, status, adminId],
+    )
+    await client.query(
+      `INSERT INTO audit_events (id, actor_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, $2, $3, 'password_reset_request', $4, $5::jsonb)`,
+      [randomUUID(), adminId, `password_reset.${status}`, requestId, JSON.stringify({ from, to: status })],
+    )
+    const updated = await client.query(
+      `SELECT pr.id, pr.user_id, pr.username, pr.phone_number, pr.email, pr.status,
+              pr.request_date, pr.updated_at, pr.temporary_password_generated_at,
+              (u.id IS NOT NULL) AS account_found,
+              (u.phone_verified AND u.phone_number = pr.phone_number) AS phone_matches
+       FROM password_reset_requests pr
+       LEFT JOIN users u ON u.id = pr.user_id
+       WHERE pr.id = $1`,
+      [requestId],
+    )
+    return mapPasswordResetRequest(updated.rows[0])
+  }, database)
+}
+
+export async function setTemporaryPassword(requestId, passwordHash, adminId, database = pool) {
+  return withTransaction(async (client) => {
+    const request = await client.query(
+      `SELECT user_id, phone_number, status, temporary_password_generated_at
+       FROM password_reset_requests WHERE id = $1 FOR UPDATE`,
+      [requestId],
+    )
+    const row = request.rows[0]
+    if (!row) {
+      const error = new Error('PASSWORD_RESET_NOT_FOUND')
+      error.code = 'PASSWORD_RESET_NOT_FOUND'
+      throw error
+    }
+    if (row.status !== 'approved') {
+      const error = new Error('PASSWORD_RESET_NOT_APPROVED')
+      error.code = 'PASSWORD_RESET_NOT_APPROVED'
+      throw error
+    }
+    if (row.temporary_password_generated_at) {
+      const error = new Error('TEMPORARY_PASSWORD_ALREADY_GENERATED')
+      error.code = 'TEMPORARY_PASSWORD_ALREADY_GENERATED'
+      throw error
+    }
+    if (!row.user_id) {
+      const error = new Error('PASSWORD_RESET_USER_NOT_FOUND')
+      error.code = 'PASSWORD_RESET_USER_NOT_FOUND'
+      throw error
+    }
+    const account = await client.query(
+      'SELECT phone_number, phone_verified FROM users WHERE id = $1 FOR UPDATE',
+      [row.user_id],
+    )
+    if (!account.rows[0]) {
+      const error = new Error('PASSWORD_RESET_USER_NOT_FOUND')
+      error.code = 'PASSWORD_RESET_USER_NOT_FOUND'
+      throw error
+    }
+    if (!account.rows[0].phone_verified || account.rows[0].phone_number !== row.phone_number) {
+      const error = new Error('PHONE_NOT_VERIFIED')
+      error.code = 'PHONE_NOT_VERIFIED'
+      throw error
+    }
+    const changed = await client.query(
+      `UPDATE users
+       SET password_hash = $2, must_change_password = true,
+           auth_token_version = auth_token_version + 1, updated_at = now()
+       WHERE id = $1
+       RETURNING auth_token_version`,
+      [row.user_id, passwordHash],
+    )
+    if (!changed.rows[0]) {
+      const error = new Error('PASSWORD_RESET_USER_NOT_FOUND')
+      error.code = 'PASSWORD_RESET_USER_NOT_FOUND'
+      throw error
+    }
+    await client.query(
+      `UPDATE password_reset_requests
+       SET temporary_password_generated_at = now(), updated_at = now()
+       WHERE id = $1`,
+      [requestId],
+    )
+    await client.query(
+      `INSERT INTO audit_events (id, actor_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, $2, 'password_reset.temporary_password_set', 'user', $3, $4::jsonb)`,
+      [randomUUID(), adminId, row.user_id, JSON.stringify({ requestId })],
+    )
+    return { userId: row.user_id, sessionVersion: Number(changed.rows[0].auth_token_version) }
+  }, database)
+}
+
+export async function getUserCredentialsById(userId, database = pool) {
+  const result = await database.query(
+    `SELECT id, password_hash, must_change_password
+     FROM users WHERE id = $1`,
+    [userId],
+  )
+  return result.rows[0] || null
+}
+
+export async function changeTemporaryPassword(userId, expectedPasswordHash, newPasswordHash, database = pool) {
+  return withTransaction(async (client) => {
+    const changed = await client.query(
+      `UPDATE users
+       SET password_hash = $3, must_change_password = false,
+           auth_token_version = auth_token_version + 1, updated_at = now()
+       WHERE id = $1 AND password_hash = $2 AND must_change_password = true
+       RETURNING auth_token_version`,
+      [userId, expectedPasswordHash, newPasswordHash],
+    )
+    if (!changed.rows[0]) {
+      const error = new Error('PASSWORD_CHANGE_NOT_REQUIRED')
+      error.code = 'PASSWORD_CHANGE_NOT_REQUIRED'
+      throw error
+    }
+    await client.query(
+      `UPDATE password_reset_requests
+       SET status = 'completed', updated_at = now()
+       WHERE user_id = $1 AND status = 'approved'`,
+      [userId],
+    )
+    await client.query(
+      `INSERT INTO audit_events (id, actor_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, $2, 'password_reset.completed', 'user', $2::text, '{}'::jsonb)`,
+      [randomUUID(), userId],
+    )
+    return { sessionVersion: Number(changed.rows[0].auth_token_version) }
+  }, database)
 }
 
 export async function getMyProfile(userId, database = pool) {
   const [userResult, profileResult, walletResult] = await Promise.all([
     database.query(
-      `SELECT u.id, u.username, u.email, u.role, u.status, p.display_name
+      `SELECT u.id, u.username, u.email, u.role, u.status, u.phone_number,
+              u.phone_verified, p.display_name
        FROM users u
        LEFT JOIN profiles p ON p.user_id = u.id
        WHERE u.id = $1`,
@@ -226,8 +501,13 @@ export async function getMyProfile(userId, database = pool) {
     ),
   ])
   if (!userResult.rows[0]) return null
+  const user = userResult.rows[0]
   return {
-    user: mapUser(userResult.rows[0]),
+    user: {
+      ...mapUser(user),
+      phoneNumber: user.phone_number,
+      phoneVerified: Boolean(user.phone_verified),
+    },
     profile: mapProfile(profileResult.rows[0]),
     wallet: mapWallet(walletResult.rows[0]),
   }
@@ -260,10 +540,11 @@ export async function getProfileByUsername(username, database = pool) {
   }
 }
 
-export async function updateProfile(userId, { username, displayName, bio, avatarUrl }, database = pool) {
+export async function updateProfile(userId, { username, displayName, bio, avatarUrl, phoneNumber }, database = pool) {
   return withTransaction(async (client) => {
     const existing = await client.query(
-      `SELECT u.id, u.username, u.email, u.role, u.status, p.display_name
+      `SELECT u.id, u.username, u.email, u.role, u.status, u.phone_number,
+              u.phone_verified, p.display_name
        FROM users u
        LEFT JOIN profiles p ON p.user_id = u.id
        WHERE u.id = $1`,
@@ -275,10 +556,16 @@ export async function updateProfile(userId, { username, displayName, bio, avatar
     const nextDisplayName = displayName?.trim() || currentUser.display_name || currentUser.username
     const updatedUser = await client.query(
       `UPDATE users
-       SET username = COALESCE($2, username), updated_at = now()
+       SET username = COALESCE($2, username),
+           phone_number = CASE WHEN $3::boolean THEN $4::text ELSE phone_number END,
+           phone_verified = CASE
+             WHEN $3::boolean AND phone_number IS DISTINCT FROM $4::text THEN false
+             ELSE phone_verified
+           END,
+           updated_at = now()
        WHERE id = $1
-       RETURNING id, username, email, role, status`,
-      [userId, nextUsername],
+       RETURNING id, username, email, role, status, phone_number, phone_verified`,
+      [userId, nextUsername, phoneNumber !== undefined, phoneNumber ?? null],
     )
     const updatedProfile = await client.query(
       `UPDATE profiles
@@ -290,9 +577,87 @@ export async function updateProfile(userId, { username, displayName, bio, avatar
       [userId, nextDisplayName, bio === undefined ? null : String(bio), avatarUrl !== undefined, avatarUrl ?? null],
     )
     return {
-      user: mapUser({ ...updatedUser.rows[0], display_name: nextDisplayName }),
+      user: {
+        ...mapUser({ ...updatedUser.rows[0], display_name: nextDisplayName }),
+        phoneNumber: updatedUser.rows[0].phone_number,
+        phoneVerified: Boolean(updatedUser.rows[0].phone_verified),
+      },
       profile: mapProfile(updatedProfile.rows[0]),
     }
+  }, database)
+}
+
+function mapPhoneVerificationUser(row) {
+  return {
+    id: row.id,
+    username: row.username,
+    displayName: row.display_name || row.username,
+    phoneNumber: row.phone_number,
+    phoneVerified: Boolean(row.phone_verified),
+    createdAt: row.created_at,
+  }
+}
+
+export async function listPhoneVerificationUsers({ verified = false, search = '', limit = 20, offset = 0 } = {}, database = pool) {
+  const result = await database.query(
+    `SELECT u.id, u.username, p.display_name, u.phone_number, u.phone_verified,
+            u.created_at, count(*) OVER()::int AS total
+     FROM users u
+     LEFT JOIN profiles p ON p.user_id = u.id
+     WHERE u.phone_number IS NOT NULL
+       AND ($1::boolean IS NULL OR u.phone_verified = $1)
+       AND ($2::text IS NULL OR u.username ILIKE '%' || $2 || '%'
+            OR COALESCE(p.display_name, '') ILIKE '%' || $2 || '%')
+     ORDER BY u.phone_verified ASC, u.created_at DESC
+     LIMIT $3 OFFSET $4`,
+    [verified, search || null, limit, offset],
+  )
+  return {
+    items: result.rows.map(mapPhoneVerificationUser),
+    total: Number(result.rows[0]?.total || 0),
+  }
+}
+
+export async function setPhoneVerification(userId, verified, adminId, database = pool) {
+  return withTransaction(async (client) => {
+    const selected = await client.query(
+      `SELECT u.id, u.username, p.display_name, u.phone_number, u.phone_verified, u.created_at
+       FROM users u
+       LEFT JOIN profiles p ON p.user_id = u.id
+       WHERE u.id = $1
+       FOR UPDATE OF u`,
+      [userId],
+    )
+    const user = selected.rows[0]
+    if (!user) return null
+    if (!user.phone_number) {
+      const error = new Error('PHONE_NUMBER_REQUIRED')
+      error.code = 'PHONE_NUMBER_REQUIRED'
+      throw error
+    }
+    const wasVerified = Boolean(user.phone_verified)
+    if (wasVerified === verified) return mapPhoneVerificationUser(user)
+    const updated = await client.query(
+      `UPDATE users SET phone_verified = $2, updated_at = now()
+       WHERE id = $1
+       RETURNING phone_verified`,
+      [userId, verified],
+    )
+    await client.query(
+      `INSERT INTO audit_events (id, actor_id, action, entity_type, entity_id, metadata)
+       VALUES ($1, $2, $3, 'user', $4, $5::jsonb)`,
+      [
+        randomUUID(),
+        adminId,
+        verified ? 'phone.verified' : 'phone.verification_revoked',
+        userId,
+        JSON.stringify({ from: wasVerified, to: verified }),
+      ],
+    )
+    return mapPhoneVerificationUser({
+      ...user,
+      phone_verified: updated.rows[0].phone_verified,
+    })
   }, database)
 }
 
