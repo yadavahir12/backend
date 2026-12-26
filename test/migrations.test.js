@@ -6,6 +6,7 @@ const schema = await readFile(new URL('../schema.sql', import.meta.url), 'utf8')
 const replyMigration = await readFile(new URL('../migrations/20261101_add_message_reply_reference.sql', import.meta.url), 'utf8')
 const adminRoundMigration = await readFile(new URL('../migrations/20261105_add_admin_round_management.sql', import.meta.url), 'utf8')
 const voiceRoomMigration = await readFile(new URL('../migrations/20261219_add_voice_room_seats.sql', import.meta.url), 'utf8')
+const androidDeviceTokensMigration = await readFile(new URL('../migrations/20261226_add_android_device_tokens.sql', import.meta.url), 'utf8')
 
 test('message reply migration matches UUID message IDs and preserves existing messages', () => {
   assert.match(schema, /CREATE TABLE IF NOT EXISTS messages\s*\(\s*id UUID PRIMARY KEY/)
@@ -34,5 +35,17 @@ test('voice room migration enforces eight seats and one seat per user in each gr
   assert.match(voiceRoomMigration, /UNIQUE \(group_id, user_id\)/)
   assert.match(voiceRoomMigration, /expires_at TIMESTAMPTZ NOT NULL/)
   assert.doesNotMatch(voiceRoomMigration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i)
+})
+
+test('Android device token migration supports multiple devices and constrains platform and ownership', () => {
+  assert.match(schema, /CREATE TABLE IF NOT EXISTS android_device_tokens/)
+  assert.match(androidDeviceTokensMigration, /id UUID PRIMARY KEY/)
+  assert.match(androidDeviceTokensMigration, /user_id UUID NOT NULL REFERENCES users\(id\) ON DELETE CASCADE/)
+  assert.match(androidDeviceTokensMigration, /token TEXT NOT NULL UNIQUE/)
+  assert.match(androidDeviceTokensMigration, /platform TEXT NOT NULL CHECK \(platform = 'android'\)/)
+  assert.match(androidDeviceTokensMigration, /created_at TIMESTAMPTZ NOT NULL DEFAULT now\(\)/)
+  assert.match(androidDeviceTokensMigration, /updated_at TIMESTAMPTZ NOT NULL DEFAULT now\(\)/)
+  assert.match(androidDeviceTokensMigration, /android_device_tokens_user_id_idx ON android_device_tokens\(user_id\)/)
+  assert.doesNotMatch(androidDeviceTokensMigration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i)
 })
 

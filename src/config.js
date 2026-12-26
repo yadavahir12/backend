@@ -4,6 +4,7 @@ const schema = z.object({
   PORT: z.coerce.number().default(4000),
   CLIENT_URL: z.string().default('http://127.0.0.1:5173'),
   DATABASE_URL: z.string().optional(),
+  FIREBASE_SERVICE_ACCOUNT_JSON: z.string().optional(),
   TURN_URL: z.string().optional(),
   TURN_SHARED_SECRET: z.string().optional(),
   TURN_CREDENTIAL_TTL_SECONDS: z.coerce.number().int().min(60).max(86400).default(3600),

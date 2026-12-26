@@ -47,6 +47,21 @@ Do not use these credentials outside local development.
 - `/api/notifications/*`
 - `/api/admin/*`
 
+## Android push notifications
+
+FCM is configured for Android APK device tokens only. It does not add website, web-push, or APNs delivery. Run `npm run migrate` with `DATABASE_URL_UNPOOLED` set to provision the Android device-token table before enabling the APIs.
+
+Authenticated Android clients can:
+
+- `POST /api/users/me/android-device-tokens` with `{ "token": "...", "platform": "android" }` to register a device. The response returns an opaque token record ID, not the FCM token.
+- `DELETE /api/users/me/android-device-tokens/:tokenId` to remove one of the current user's devices.
+
+The owner administrator can send to a user's active Android devices using `POST /api/admin/notifications/android/users/:userId`, or to every active user with a registered Android device using `POST /api/admin/notifications/android/broadcast`. Both accept `{ "title": "...", "body": "...", "data": { "deepLink": "..." } }`; `data` is optional and must contain string values. These routes use the existing owner-admin authorization.
+
+Set `FIREBASE_SERVICE_ACCOUNT_JSON` in the backend deployment to the Firebase service-account JSON for the Android app's Firebase project. Enable the Firebase Cloud Messaging API and grant the account only the FCM send permission it needs. In Render, add `FIREBASE_SERVICE_ACCOUNT_JSON` as a secret environment variable on the backend service and paste the JSON contents as its value; do not commit a credential file or put credentials in the APK. Rotate the key if it is exposed. Without the credential, the backend starts normally but notification sending returns `503`. Set the existing `OWNER_EMAIL` to the intended administrator account and replace the development `JWT_SECRET` with a strong deployment secret; the send endpoints deny access when `OWNER_EMAIL` is unset or does not match.
+
+FCM requests are sent in sequential batches of at most 500 Android tokens. Only tokens reported as unregistered or invalid by FCM are removed; other delivery failures are reported but retained for retry. Token values and service-account credentials are never included in API responses or application logs.
+
 Group messages accept an optional `replyToMessageId` that must reference a message in the same group. `DELETE /api/groups/:id/messages/:messageId` deletes a message for everyone; only its sender can perform this operation. Deleted messages remain in history as “This message was deleted,” and their reply previews update accordingly. Group members receive `message.created` and `message.deleted` Socket.IO events.
 
 Public profile responses expose display name, username, avatar, bio, level, and follower/following counts; they do not include email or wallet data.

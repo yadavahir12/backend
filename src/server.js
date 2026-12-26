@@ -12,6 +12,15 @@ import { countOnlineGroupMembers } from './groupPresenceRules.js'
 import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive, pruneSpeakingUsers, removeSpeakingUser } from './voiceRoomRules.js'
 import { isValidProfileAvatarDataUrl, MAX_PROFILE_AVATAR_BYTES } from './profileAvatar.js'
 import {
+  deleteAndroidDeviceTokens,
+  getAllAndroidDeviceTokens,
+  getAndroidDeviceTokensForUser,
+  registerAndroidDeviceToken,
+  removeAndroidDeviceToken,
+} from './androidDeviceTokens.js'
+import { sendAndroidNotification } from './firebaseMessaging.js'
+import { registerFcmRoutes } from './fcmRoutes.js'
+import {
   createUser,
   createPrediction as createPersistentPrediction,
   createGroup as createPersistentGroup,
@@ -135,6 +144,22 @@ async function requireOwnerAdmin(request, reply) {
     return reply.code(403).send({ success: false, error: { code: 'FORBIDDEN', message: 'Owner access required' } })
   }
 }
+
+registerFcmRoutes(app, {
+  requireAuth,
+  requireOwnerAdmin,
+  databaseAvailable: () => !demoMode,
+  tokenStore: {
+    register: registerAndroidDeviceToken,
+    remove: removeAndroidDeviceToken,
+    getForUser: getAndroidDeviceTokensForUser,
+    getAll: getAllAndroidDeviceTokens,
+  },
+  sendNotification: (tokens, notification) => sendAndroidNotification(tokens, notification, {
+    deleteTokens: deleteAndroidDeviceTokens,
+  }),
+})
+
 function seed() {
   if (state.users.length) return
   const id = 'demo-user-alex'

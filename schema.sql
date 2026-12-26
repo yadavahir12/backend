@@ -31,8 +31,17 @@ CREATE TRIGGER game_round_result_immutable
 CREATE TABLE IF NOT EXISTS game_predictions (id UUID PRIMARY KEY, user_id UUID REFERENCES users(id), round_id UUID REFERENCES game_rounds(id), selected_color TEXT NOT NULL, virtual_coin_amount INTEGER NOT NULL CHECK (virtual_coin_amount > 0), status TEXT NOT NULL DEFAULT 'pending', reward INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (user_id, round_id));
 CREATE TABLE IF NOT EXISTS leaderboard_seasons (id UUID PRIMARY KEY, name TEXT NOT NULL, starts_at TIMESTAMPTZ NOT NULL, ends_at TIMESTAMPTZ NOT NULL, status TEXT NOT NULL DEFAULT 'active');
 CREATE TABLE IF NOT EXISTS notifications (id UUID PRIMARY KEY, user_id UUID REFERENCES users(id) ON DELETE CASCADE, type TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, read_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS android_device_tokens (
+  id UUID PRIMARY KEY,
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token TEXT NOT NULL UNIQUE,
+  platform TEXT NOT NULL CHECK (platform = 'android'),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS audit_events (id UUID PRIMARY KEY, actor_id UUID REFERENCES users(id), action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS messages_group_created_idx ON messages(group_id, created_at);
 CREATE INDEX IF NOT EXISTS voice_room_seats_expiry_idx ON voice_room_seats(expires_at);
 CREATE INDEX IF NOT EXISTS predictions_round_idx ON game_predictions(round_id);
 CREATE INDEX IF NOT EXISTS notifications_user_read_idx ON notifications(user_id, read_at);
+CREATE INDEX IF NOT EXISTS android_device_tokens_user_id_idx ON android_device_tokens(user_id);
