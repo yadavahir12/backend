@@ -6,6 +6,7 @@ import jwt from 'jsonwebtoken'
 import { Server as SocketServer } from 'socket.io'
 import { createHmac, randomUUID } from 'node:crypto'
 import { config, demoMode, pool, state } from './db.js'
+import { normalizeMobileNumber } from './mobileNumber.js'
 import { GAME_COLORS, compareTotalWins, generateFairGameResult, rankCoinBalances } from './gameRules.js'
 import { matchesOwnerEmail } from './ownerAccess.js'
 import { countOnlineGroupMembers } from './groupPresenceRules.js'
@@ -453,13 +454,21 @@ app.get('/ready', async (request, reply) => {
   }
 })
 app.post('/api/auth/register', async (request, reply) => {
-  const { username, email, password, displayName = username } = request.body || {}
-  if (typeof username !== 'string' || typeof email !== 'string' || typeof password !== 'string'
-    || !username.trim() || !email.trim() || password.length < 8) {
-    return reply.code(400).send({ success: false, error: { code: 'INVALID_INPUT', message: 'Username, email, and an 8-character password are required' } })
+  const { username, email, mobileNumber, password, displayName = username } = request.body || {}
+  const registeringByMobile = typeof mobileNumber === 'string'
+  if (typeof username !== 'string' || typeof password !== 'string' || !username.trim() || password.length < 8
+    || (!registeringByMobile && (typeof email !== 'string' || !email.trim()))) {
+    return reply.code(400).send({ success: false, error: { code: 'INVALID_INPUT', message: 'Username, an email address or mobile number, and an 8-character password are required' } })
+  }
+  if (registeringByMobile && email !== undefined) {
+    return reply.code(400).send({ success: false, error: { code: 'INVALID_INPUT', message: 'Provide either an email address or a mobile number, not both' } })
+  }
+  const normalizedMobileNumber = registeringByMobile ? normalizeMobileNumber(mobileNumber) : null
+  if (registeringByMobile && !normalizedMobileNumber) {
+    return reply.code(400).send({ success: false, error: { code: 'INVALID_MOBILE_NUMBER', message: 'Enter a valid mobile number with 7 to 15 digits.' } })
   }
   const normalizedUsername = username.trim()
-  const normalizedEmail = email.trim().toLowerCase()
+  const normalizedEmail = registeringByMobile ? null : email.trim().toLowerCase()
   const normalizedDisplayName = String(displayName).trim()
   const passwordHash = await bcrypt.hash(password, 12)
   if (!demoMode) {
@@ -467,25 +476,46 @@ app.post('/api/auth/register', async (request, reply) => {
       const created = await createUser({
         username: normalizedUsername,
         email: normalizedEmail,
+        mobileNumber: normalizedMobileNumber,
         passwordHash,
         displayName: normalizedDisplayName || normalizedUsername,
       })
       return reply.code(201).send({ success: true, data: { user: created.user, token: issueToken(created.user) } })
     } catch (error) {
-      if (error.code === '23505') return reply.code(409).send({ success: false, error: { code: 'DUPLICATE_USER', message: 'Username or email already exists' } })
+      if (error.code === '23505') {
+        if (error.constraint?.includes('mobile_number')) {
+          return reply.code(409).send({ success: false, error: { code: 'DUPLICATE_MOBILE_NUMBER', message: 'This mobile number is already registered.' } })
+        }
+        if (error.constraint?.includes('username')) {
+          return reply.code(409).send({ success: false, error: { code: 'DUPLICATE_USERNAME', message: 'This username is already registered.' } })
+        }
+        return reply.code(409).send({ success: false, error: { code: 'DUPLICATE_USER', message: 'Username or email already exists' } })
+      }
       throw error
     }
   }
-  if (state.users.some((user) => user.username === username || user.email === email)) return reply.code(409).send({ success: false, error: { code: 'DUPLICATE_USER', message: 'Username or email already exists' } })
-  const user = { id: randomUUID(), username: normalizedUsername, email: normalizedEmail, passwordHash, role: 'user', status: 'active', displayName: normalizedDisplayName || normalizedUsername, wins: 0, gamesPlayed: 0, createdAt: now() }
+  const duplicateUsername = state.users.some((user) => user.username.toLowerCase() === normalizedUsername.toLowerCase())
+  const duplicateIdentifier = state.users.some((user) => registeringByMobile
+    ? user.mobileNumber === normalizedMobileNumber
+    : user.email?.toLowerCase() === normalizedEmail)
+  if (duplicateUsername) return reply.code(409).send({ success: false, error: { code: 'DUPLICATE_USERNAME', message: 'This username is already registered.' } })
+  if (duplicateIdentifier) {
+    return registeringByMobile
+      ? reply.code(409).send({ success: false, error: { code: 'DUPLICATE_MOBILE_NUMBER', message: 'This mobile number is already registered.' } })
+      : reply.code(409).send({ success: false, error: { code: 'DUPLICATE_USER', message: 'Username or email already exists' } })
+  }
+  const user = { id: randomUUID(), username: normalizedUsername, email: normalizedEmail, mobileNumber: normalizedMobileNumber, passwordHash, role: 'user', status: 'active', displayName: normalizedDisplayName || normalizedUsername, wins: 0, gamesPlayed: 0, createdAt: now() }
   state.users.push(user); state.profiles.push({ userId: user.id, displayName: user.displayName, bio: '', avatarUrl: null, level: 1, experience: 0 }); state.wallets.push({ userId: user.id, balance: 0 })
   return reply.code(201).send({ success: true, data: { user: publicUser(user), token: issueToken(user) } })
 })
 app.post('/api/auth/login', async (request, reply) => {
   const username = typeof request.body?.username === 'string' ? request.body.username.trim() : ''
   const password = typeof request.body?.password === 'string' ? request.body.password : ''
+  const mobileNumber = normalizeMobileNumber(username)
   const user = demoMode
-    ? state.users.find((item) => item.username.toLowerCase() === username.toLowerCase() || item.email.toLowerCase() === username.toLowerCase())
+    ? state.users.find((item) => item.username.toLowerCase() === username.toLowerCase()
+      || item.email?.toLowerCase() === username.toLowerCase()
+      || (mobileNumber && item.mobileNumber === mobileNumber))
     : await getUserByLogin(username || '')
   const passwordHash = user?.passwordHash || user?.password_hash
   if (!user || !(await bcrypt.compare(password, passwordHash || ''))) return reply.code(401).send({ success: false, error: { code: 'INVALID_CREDENTIALS', message: 'Invalid credentials' } })

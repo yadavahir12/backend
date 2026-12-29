@@ -47,6 +47,14 @@ Do not use these credentials outside local development.
 - `/api/notifications/*`
 - `/api/admin/*`
 
+## Authentication
+
+New registrations use `POST /api/auth/register` with `{ "username": "...", "mobileNumber": "...", "password": "...", "displayName": "..." }`. Mobile numbers may contain an optional `+`, spaces, parentheses, or hyphens and must contain 7–15 digits after formatting is removed. The backend stores a normalized number and rejects duplicates.
+
+The legacy email registration request `{ "username": "...", "email": "...", "password": "...", "displayName": "..." }` remains supported for already-released clients. Login continues to use `POST /api/auth/login` with `{ "username": "<username, email, or mobile number>", "password": "..." }`; email and mobile identifiers are resolved automatically. Existing email/password accounts and password hashes are unchanged.
+
+Before deploying the API change to an existing database, run `npm run migrate` using `DATABASE_URL_UNPOOLED`. The migration makes `users.email` nullable for new mobile accounts and adds a unique nullable `users.mobile_number` column without modifying existing user rows.
+
 ## Android push notifications
 
 FCM is configured for Android APK device tokens only. It does not add website, web-push, or APNs delivery. Run `npm run migrate` with `DATABASE_URL_UNPOOLED` set to provision the Android device-token table before enabling the APIs.

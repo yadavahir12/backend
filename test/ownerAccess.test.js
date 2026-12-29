@@ -77,6 +77,48 @@ test('owner email matching is case-insensitive and denies missing configuration'
   assert.equal(matchesOwnerEmail('', 'owner@example.com'), false)
 })
 
+test('mobile registration validates and deduplicates normalized numbers while supporting mobile login', async () => {
+  const backend = await startBackend('')
+  try {
+    const invalid = await apiRequest(backend.baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: { username: 'mobile-player', mobileNumber: '123abc456789', password: 'valid-test-password' },
+    })
+    assert.equal(invalid.status, 400)
+    assert.equal(invalid.body.error.code, 'INVALID_MOBILE_NUMBER')
+
+    const registration = await apiRequest(backend.baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: { username: 'mobile-player', mobileNumber: '+91 (98765) 43210', password: 'valid-test-password' },
+    })
+    assert.equal(registration.status, 201)
+    assert.equal(registration.body.data.user.email, null)
+
+    const duplicate = await apiRequest(backend.baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: { username: 'another-player', mobileNumber: '0091-98765-43210', password: 'valid-test-password' },
+    })
+    assert.equal(duplicate.status, 409)
+    assert.equal(duplicate.body.error.code, 'DUPLICATE_MOBILE_NUMBER')
+
+    const mobileLogin = await apiRequest(backend.baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: { username: '0091-98765-43210', password: 'valid-test-password' },
+    })
+    assert.equal(mobileLogin.status, 200)
+    assert.equal(mobileLogin.body.data.user.id, registration.body.data.user.id)
+
+    const legacyLogin = await apiRequest(backend.baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: { username: 'alex@example.com', password: 'demo-password' },
+    })
+    assert.equal(legacyLogin.status, 200)
+    assert.equal(legacyLogin.body.data.user.id, 'demo-user-alex')
+  } finally {
+    await stopBackend(backend.child)
+  }
+})
+
 test('group list returns the latest real message preview after sending', async () => {
   const backend = await startBackend('alex@example.com')
   try {

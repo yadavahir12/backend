@@ -7,6 +7,7 @@ const replyMigration = await readFile(new URL('../migrations/20261101_add_messag
 const adminRoundMigration = await readFile(new URL('../migrations/20261105_add_admin_round_management.sql', import.meta.url), 'utf8')
 const voiceRoomMigration = await readFile(new URL('../migrations/20261219_add_voice_room_seats.sql', import.meta.url), 'utf8')
 const androidDeviceTokensMigration = await readFile(new URL('../migrations/20261226_add_android_device_tokens.sql', import.meta.url), 'utf8')
+const mobileNumberMigration = await readFile(new URL('../migrations/20261229_add_mobile_number_auth.sql', import.meta.url), 'utf8')
 
 test('message reply migration matches UUID message IDs and preserves existing messages', () => {
   assert.match(schema, /CREATE TABLE IF NOT EXISTS messages\s*\(\s*id UUID PRIMARY KEY/)
@@ -47,5 +48,14 @@ test('Android device token migration supports multiple devices and constrains pl
   assert.match(androidDeviceTokensMigration, /updated_at TIMESTAMPTZ NOT NULL DEFAULT now\(\)/)
   assert.match(androidDeviceTokensMigration, /android_device_tokens_user_id_idx ON android_device_tokens\(user_id\)/)
   assert.doesNotMatch(androidDeviceTokensMigration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i)
+})
+
+test('mobile authentication migration preserves email accounts and uniquely indexes mobile numbers', () => {
+  assert.match(schema, /email TEXT UNIQUE, mobile_number TEXT/)
+  assert.match(schema, /users_mobile_number_unique_idx ON users\(mobile_number\)/)
+  assert.match(mobileNumberMigration, /ALTER COLUMN email DROP NOT NULL/)
+  assert.match(mobileNumberMigration, /ADD COLUMN IF NOT EXISTS mobile_number TEXT/)
+  assert.match(mobileNumberMigration, /CREATE UNIQUE INDEX IF NOT EXISTS users_mobile_number_unique_idx ON users\(mobile_number\)/)
+  assert.doesNotMatch(mobileNumberMigration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i)
 })
 

@@ -145,7 +145,7 @@ test('creates a user, profile, and 120-Coin signup bonus atomically', async () =
   assert.equal(result.wallet.balance, 120)
   assert.deepEqual(database.calls.map(({ text }) => text), [
     'BEGIN',
-    'INSERT INTO users (id, username, email, password_hash)\n       VALUES ($1, $2, $3, $4)\n       RETURNING id, username, email, role, status',
+    'INSERT INTO users (id, username, email, mobile_number, password_hash)\n       VALUES ($1, $2, $3, $4, $5)\n       RETURNING id, username, email, role, status',
     'INSERT INTO profiles (user_id, display_name)\n       VALUES ($1, $2)\n       RETURNING user_id, display_name, bio, avatar_url, level, experience, privacy, created_at, updated_at',
     'INSERT INTO coin_wallets (user_id, balance)\n       VALUES ($1, 120)\n       RETURNING user_id, balance, created_at, updated_at',
     `INSERT INTO coin_transactions
@@ -153,10 +153,28 @@ test('creates a user, profile, and 120-Coin signup bonus atomically', async () =
        VALUES ($1, $2, 'SIGNUP_BONUS', 120, 0, 120, 'signup', $3, 'Signup bonus', $4)`,
     'COMMIT',
   ])
-  assert.deepEqual(database.calls[1].values, ['user-id', 'player', 'player@example.com', '$2b$12$hashed'])
+  assert.deepEqual(database.calls[1].values, ['user-id', 'player', 'player@example.com', null, '$2b$12$hashed'])
   assert.deepEqual(database.calls[4].values.slice(1), ['user-id', 'user-id', 'signup-bonus:user-id'])
   assert.equal(database.calls.filter(({ text }) => text.startsWith('INSERT INTO coin_transactions')).length, 1)
   assert.equal(database.released, true)
+})
+
+test('creates mobile-number users without assigning or changing an email address', async () => {
+  const database = createFakePool([
+    { id: 'mobile-user-id', username: 'mobile-player', email: null, role: 'user', status: 'active' },
+    { user_id: 'mobile-user-id', display_name: 'Mobile Player', bio: '', level: 1, experience: 0, privacy: {} },
+    { user_id: 'mobile-user-id', balance: 120 },
+  ])
+  await createUser({
+    id: 'mobile-user-id',
+    username: 'mobile-player',
+    mobileNumber: '+919876543210',
+    passwordHash: '$2b$12$hashed',
+    displayName: 'Mobile Player',
+  }, database)
+
+  assert.deepEqual(database.calls[1].values, ['mobile-user-id', 'mobile-player', null, '+919876543210', '$2b$12$hashed'])
+  assert.match(database.calls[1].text, /INSERT INTO users \(id, username, email, mobile_number, password_hash\)/)
 })
 
 test('rolls back account and wallet creation when signup bonus ledger insertion fails', async () => {
@@ -218,7 +236,7 @@ test('looks up login names and authenticated users with parameterized SQL', asyn
   const database = createFakePool([user, user])
 
   assert.equal((await getUserByLogin('  PLAYER@EXAMPLE.COM  ', database)).id, 'user-id')
-  assert.deepEqual(database.calls[0].values, ['PLAYER@EXAMPLE.COM'])
+  assert.deepEqual(database.calls[0].values, ['PLAYER@EXAMPLE.COM', null])
   assert.match(database.calls[0].text, /WHERE lower\(u\.username\) = lower\(\$1\) OR lower\(u\.email\) = lower\(\$1\)/)
 
   const mapped = await getUserById('user-id', database)
@@ -231,6 +249,15 @@ test('looks up login names and authenticated users with parameterized SQL', asyn
     displayName: 'Player',
   })
   assert.deepEqual(database.calls[1].values, ['user-id'])
+})
+
+test('normalizes a mobile-number login identifier for the persisted user lookup', async () => {
+  const database = createFakePool([{ id: 'mobile-user-id', username: 'mobile-player' }])
+  const user = await getUserByLogin('+91 (98765) 43210', database)
+
+  assert.equal(user.id, 'mobile-user-id')
+  assert.deepEqual(database.calls[0].values, ['+91 (98765) 43210', '+919876543210'])
+  assert.match(database.calls[0].text, /u\.mobile_number = \$2/)
 })
 
 test('updates username and profile fields in one parameterized transaction', async () => {

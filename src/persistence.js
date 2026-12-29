@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { pool, withTransaction } from './db.js'
 import { generateFairGameResult } from './gameRules.js'
+import { normalizeMobileNumber } from './mobileNumber.js'
 
 export function mapUser(row) {
   if (!row) return null
@@ -145,13 +146,13 @@ export function mapNotification(row) {
   }
 }
 
-export async function createUser({ id = randomUUID(), username, email, passwordHash, displayName }, database = pool) {
+export async function createUser({ id = randomUUID(), username, email = null, mobileNumber = null, passwordHash, displayName }, database = pool) {
   return withTransaction(async (client) => {
     const inserted = await client.query(
-      `INSERT INTO users (id, username, email, password_hash)
-       VALUES ($1, $2, $3, $4)
+      `INSERT INTO users (id, username, email, mobile_number, password_hash)
+       VALUES ($1, $2, $3, $4, $5)
        RETURNING id, username, email, role, status`,
-      [id, username, email, passwordHash],
+      [id, username, email, mobileNumber, passwordHash],
     )
     const user = inserted.rows[0]
     const profile = await client.query(
@@ -182,14 +183,21 @@ export async function createUser({ id = randomUUID(), username, email, passwordH
 
 export async function getUserByLogin(login, database = pool) {
   const identifier = String(login || '').trim()
+  const mobileNumber = normalizeMobileNumber(identifier)
   const result = await database.query(
     `SELECT u.id, u.username, u.email, u.password_hash, u.role, u.status,
             p.display_name
      FROM users u
      LEFT JOIN profiles p ON p.user_id = u.id
      WHERE lower(u.username) = lower($1) OR lower(u.email) = lower($1)
+        OR ($2::text IS NOT NULL AND u.mobile_number = $2)
+     ORDER BY CASE
+       WHEN lower(u.username) = lower($1) THEN 0
+       WHEN lower(u.email) = lower($1) THEN 1
+       ELSE 2
+     END
      LIMIT 1`,
-    [identifier],
+    [identifier, mobileNumber],
   )
   return result.rows[0] || null
 }
