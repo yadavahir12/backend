@@ -8,6 +8,7 @@ const adminRoundMigration = await readFile(new URL('../migrations/20261105_add_a
 const voiceRoomMigration = await readFile(new URL('../migrations/20261219_add_voice_room_seats.sql', import.meta.url), 'utf8')
 const androidDeviceTokensMigration = await readFile(new URL('../migrations/20261226_add_android_device_tokens.sql', import.meta.url), 'utf8')
 const mobileNumberMigration = await readFile(new URL('../migrations/20261229_add_mobile_number_auth.sql', import.meta.url), 'utf8')
+const diamondWalletMigration = await readFile(new URL('../migrations/20261230_add_diamond_wallets.sql', import.meta.url), 'utf8')
 
 test('message reply migration matches UUID message IDs and preserves existing messages', () => {
   assert.match(schema, /CREATE TABLE IF NOT EXISTS messages\s*\(\s*id UUID PRIMARY KEY/)
@@ -59,3 +60,13 @@ test('mobile authentication migration preserves email accounts and uniquely inde
   assert.doesNotMatch(mobileNumberMigration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i)
 })
 
+test('Diamond wallet migration creates zero-balance accounts and idempotent win ledger without deleting data', () => {
+  assert.match(schema, /CREATE TABLE IF NOT EXISTS diamond_wallets/)
+  assert.match(schema, /CREATE TABLE IF NOT EXISTS diamond_transactions/)
+  assert.match(diamondWalletMigration, /REFERENCES users\(id\) ON DELETE CASCADE/)
+  assert.match(diamondWalletMigration, /balance BIGINT NOT NULL DEFAULT 0 CHECK \(balance >= 0\)/)
+  assert.match(diamondWalletMigration, /idempotency_key TEXT NOT NULL UNIQUE/)
+  assert.match(diamondWalletMigration, /UNIQUE \(user_id, type, reference_type, reference_id\)/)
+  assert.match(diamondWalletMigration, /SELECT id, 0\s+FROM users\s+ON CONFLICT \(user_id\) DO NOTHING/)
+  assert.doesNotMatch(diamondWalletMigration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i)
+})

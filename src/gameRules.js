@@ -12,6 +12,16 @@ export function isValidColor(color) {
   return GAME_COLORS.includes(color)
 }
 
+export function calculateDiamondWinReward(coinsStaked) {
+  if (!Number.isSafeInteger(coinsStaked) || coinsStaked <= 0) {
+    throw new Error('INVALID_DIAMOND_REWARD_STAKE')
+  }
+  const stake = BigInt(coinsStaked)
+  const reward = (stake * 105n + 99n) / 100n
+  if (reward > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error('DIAMOND_REWARD_LIMIT_EXCEEDED')
+  return Number(reward)
+}
+
 export function compareTotalWins(left, right) {
   return (right.wins || 0) - (left.wins || 0)
 }

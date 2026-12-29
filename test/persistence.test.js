@@ -19,6 +19,7 @@ import {
   getGameResult,
   getGameHistory,
   getGameRoundHistory,
+  getDiamondWallet,
   getRoundColorStats,
   getGroup,
   getGroupMessages,
@@ -122,6 +123,8 @@ test('creates a user, profile, and 120-Coin signup bonus atomically', async () =
     { id: 'user-id', username: 'player', email: 'player@example.com', role: 'user', status: 'active' },
     { user_id: 'user-id', display_name: 'Player', bio: '', level: 1, experience: 0, privacy: {} },
     { user_id: 'user-id', balance: 120 },
+    undefined,
+    undefined,
   ])
   const result = await createUser({
     id: 'user-id',
@@ -148,13 +151,15 @@ test('creates a user, profile, and 120-Coin signup bonus atomically', async () =
     'INSERT INTO users (id, username, email, mobile_number, password_hash)\n       VALUES ($1, $2, $3, $4, $5)\n       RETURNING id, username, email, role, status',
     'INSERT INTO profiles (user_id, display_name)\n       VALUES ($1, $2)\n       RETURNING user_id, display_name, bio, avatar_url, level, experience, privacy, created_at, updated_at',
     'INSERT INTO coin_wallets (user_id, balance)\n       VALUES ($1, 120)\n       RETURNING user_id, balance, created_at, updated_at',
+    'INSERT INTO diamond_wallets (user_id, balance)\n       VALUES ($1, 0)',
     `INSERT INTO coin_transactions
          (id, user_id, type, amount, balance_before, balance_after, reference_type, reference_id, description, idempotency_key)
        VALUES ($1, $2, 'SIGNUP_BONUS', 120, 0, 120, 'signup', $3, 'Signup bonus', $4)`,
     'COMMIT',
   ])
   assert.deepEqual(database.calls[1].values, ['user-id', 'player', 'player@example.com', null, '$2b$12$hashed'])
-  assert.deepEqual(database.calls[4].values.slice(1), ['user-id', 'user-id', 'signup-bonus:user-id'])
+  assert.deepEqual(database.calls[4].values, ['user-id'])
+  assert.deepEqual(database.calls[5].values.slice(1), ['user-id', 'user-id', 'signup-bonus:user-id'])
   assert.equal(database.calls.filter(({ text }) => text.startsWith('INSERT INTO coin_transactions')).length, 1)
   assert.equal(database.released, true)
 })
@@ -164,6 +169,8 @@ test('creates mobile-number users without assigning or changing an email address
     { id: 'mobile-user-id', username: 'mobile-player', email: null, role: 'user', status: 'active' },
     { user_id: 'mobile-user-id', display_name: 'Mobile Player', bio: '', level: 1, experience: 0, privacy: {} },
     { user_id: 'mobile-user-id', balance: 120 },
+    undefined,
+    undefined,
   ])
   await createUser({
     id: 'mobile-user-id',
@@ -182,7 +189,9 @@ test('rolls back account and wallet creation when signup bonus ledger insertion 
     { id: 'user-id', username: 'player', email: 'player@example.com', role: 'user', status: 'active' },
     { user_id: 'user-id', display_name: 'Player', bio: '', level: 1, experience: 0, privacy: {} },
     { user_id: 'user-id', balance: 120 },
-  ], 3)
+    undefined,
+    undefined,
+  ], 4)
 
   await assert.rejects(() => createUser({
     id: 'user-id',
@@ -322,6 +331,15 @@ test('reads wallet balance and mapped transaction history from Postgres', async 
     createdAt: 'created',
   }])
   assert.deepEqual(database.calls.map(({ values }) => values), [['user-id'], ['user-id']])
+
+  const diamondDatabase = createFakePool([{ user_id: 'user-id', balance: '73', created_at: 'created', updated_at: 'updated' }])
+  assert.deepEqual(await getDiamondWallet('user-id', diamondDatabase), {
+    userId: 'user-id',
+    balance: 73,
+    createdAt: 'created',
+    updatedAt: 'updated',
+  })
+  assert.match(diamondDatabase.calls[0].text, /FROM diamond_wallets WHERE user_id = \$1/)
 })
 
 test('reads actual admin coin totals from wallets and adjustment transactions', async () => {
@@ -814,22 +832,92 @@ test('settles an expired round once with a server-generated color and audits the
     undefined,
     expiredRound,
     { ...expiredRound, status: 'completed', result: 'Red', result_generated_at: 'generated' },
+    [],
     undefined,
     undefined,
   ])
-  const result = await settleExpiredGameRound(['Red', 'Green', 'Violet'], database)
+  const result = await settleExpiredGameRound(['Red'], database)
   assert.equal(result.status, 'completed')
-  assert.ok(['Red', 'Green', 'Violet'].includes(result.result))
-  assert.ok(['Red', 'Green', 'Violet'].includes(database.calls[3].values[1]))
-  assert.equal(JSON.parse(database.calls[5].values[2]).result, database.calls[3].values[1])
+  assert.equal(result.result, 'Red')
+  assert.equal(database.calls[3].values[1], 'Red')
+  assert.equal(JSON.parse(database.calls[6].values[2]).result, 'Red')
   assert.equal(result.resultGeneratedAt, 'generated')
-  assert.match(database.calls[4].text, /UPDATE game_predictions/)
-  assert.match(database.calls[5].text, /game\.round\.result_generated/)
-  assert.equal(database.calls[5].values[2].includes('"algorithm":"node:crypto.randomInt"'), true)
+  assert.match(database.calls[5].text, /UPDATE game_predictions/)
+  assert.match(database.calls[6].text, /game\.round\.result_generated/)
+  assert.equal(database.calls[6].values[2].includes('"algorithm":"node:crypto.randomInt"'), true)
 
   const alreadySettled = createFakePool([undefined, undefined])
   assert.equal(await settleExpiredGameRound(['Red', 'Green', 'Violet'], alreadySettled), null)
   assert.equal(alreadySettled.calls.some(({ text }) => text.includes('game.round.result_generated')), false)
+})
+
+test('credits the exact rounded-up Diamond win reward atomically and skips duplicate ledger credits', async () => {
+  const expiredRound = {
+    id: 'round-id',
+    round_number: '2050',
+    status: 'active',
+    start_time: 'start',
+    end_time: 'end',
+    result: null,
+  }
+  const winningPrediction = { id: 'prediction-id', user_id: 'user-id', virtual_coin_amount: 50 }
+  const database = createFakePool([
+    undefined,
+    expiredRound,
+    { ...expiredRound, status: 'completed', result: 'Red', result_generated_at: 'generated' },
+    [winningPrediction],
+    undefined,
+    undefined,
+    { user_id: 'user-id', balance: '100' },
+    { id: 'diamond-transaction-id' },
+    { user_id: 'user-id', balance: '153' },
+    undefined,
+  ])
+  await settleExpiredGameRound(['Red'], database)
+  const creditInsert = database.calls.find(({ text }) => text.startsWith('INSERT INTO diamond_transactions'))
+  assert.deepEqual(creditInsert.values.slice(1), ['user-id', 53, 100, 153, 'prediction-id', 'game-win:prediction-id'])
+  assert.match(creditInsert.text, /ON CONFLICT DO NOTHING/)
+  assert.match(database.calls.find(({ text }) => text.startsWith('UPDATE diamond_wallets')).text, /SET balance = \$2/)
+
+  const duplicateDatabase = createFakePool([
+    undefined,
+    expiredRound,
+    { ...expiredRound, status: 'completed', result: 'Red', result_generated_at: 'generated' },
+    [winningPrediction],
+    undefined,
+    undefined,
+    { user_id: 'user-id', balance: '153' },
+    [],
+    undefined,
+  ])
+  await settleExpiredGameRound(['Red'], duplicateDatabase)
+  assert.equal(duplicateDatabase.calls.some(({ text }) => text.startsWith('UPDATE diamond_wallets')), false)
+  assert.equal(duplicateDatabase.calls.at(-1).text, 'COMMIT')
+})
+
+test('settles a winning prediction without a user ID and records that no wallet credit was made', async () => {
+  const expiredRound = {
+    id: 'round-id',
+    round_number: '2050',
+    status: 'active',
+    start_time: 'start',
+    end_time: 'end',
+    result: null,
+  }
+  const database = createFakePool([
+    undefined,
+    expiredRound,
+    { ...expiredRound, status: 'completed', result: 'Red', result_generated_at: 'generated' },
+    [{ id: 'orphan-prediction-id', user_id: null, virtual_coin_amount: 50 }],
+    undefined,
+    undefined,
+  ])
+  const result = await settleExpiredGameRound(['Red'], database)
+  assert.equal(result.status, 'completed')
+  assert.match(database.calls[5].text, /UPDATE game_predictions/)
+  assert.equal(database.calls.some(({ text }) => text.startsWith('INSERT INTO diamond_wallets')), false)
+  assert.equal(JSON.parse(database.calls[6].values[2]).unawardedWinningPredictions, 1)
+  assert.equal(database.calls.at(-1).text, 'COMMIT')
 })
 
 test('calculates privacy-safe round color aggregates from prediction records', async () => {
@@ -1015,6 +1103,7 @@ test('reads game history and persistent leaderboard statistics', async () => {
     virtual_coin_amount: 12,
     status: 'won',
     reward: 24,
+    diamond_reward: '53',
     created_at: 'created',
     round_result: 'Green',
     round_status: 'completed',
@@ -1028,12 +1117,14 @@ test('reads game history and persistent leaderboard statistics', async () => {
     virtualCoinAmount: 12,
     status: 'won',
     reward: 24,
+    diamondReward: 53,
     createdAt: 'created',
     result: 'Green',
     roundStatus: 'completed',
   })
   assert.deepEqual(resultDatabase.calls[0].values, ['prediction-id', 'user-id'])
   assert.match(resultDatabase.calls[0].text, /WHERE gp\.id = \$1 AND gp\.user_id = \$2/)
+  assert.match(resultDatabase.calls[0].text, /LEFT JOIN diamond_transactions/)
 
   const statsDatabase = createFakePool([{ id: 'user-id', username: 'player', wins: 2, games: 5 }])
   assert.deepEqual(await getPersistentLeaderboard('total_wins', statsDatabase), [{ id: 'user-id', username: 'player', wins: 2, games: 5 }])

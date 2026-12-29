@@ -61,6 +61,7 @@ import {
   renewVoiceSeat,
   setVoiceSeatState,
   getWallet as getPersistentWallet,
+  getDiamondWallet as getPersistentDiamondWallet,
   getWalletTransactions as getPersistentWalletTransactions,
   getMyProfile,
   getProfileByUsername,
@@ -621,6 +622,22 @@ app.get('/api/wallet', { preHandler: requireAuth }, async (request) => ({
     ? state.wallets.find((wallet) => wallet.userId === request.user.id)
     : await getPersistentWallet(request.user.id),
 }))
+app.get('/api/diamonds/wallet', { preHandler: requireAuth }, async (request, reply) => {
+  if (demoMode) {
+    return reply.code(503).send({
+      success: false,
+      error: { code: 'DATABASE_REQUIRED', message: 'A persistent database is required for Diamond wallets.' },
+    })
+  }
+  const wallet = await getPersistentDiamondWallet(request.user.id)
+  if (!wallet) {
+    return reply.code(404).send({
+      success: false,
+      error: { code: 'DIAMOND_WALLET_NOT_FOUND', message: 'Your Diamond wallet is not available.' },
+    })
+  }
+  return { success: true, data: wallet }
+})
 app.get('/api/wallet/transactions', { preHandler: requireAuth }, async (request) => ({
   success: true,
   data: demoMode
@@ -1096,9 +1113,13 @@ app.get('/api/games/history', { preHandler: requireAuth }, async (request) => ({
 }))
 app.get('/api/game/predictions/:id/result', { preHandler: requireAuth }, async (request, reply) => {
   if (!isUuid(request.params.id)) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Game result not found' } })
-  const prediction = demoMode
+  let prediction = demoMode
     ? state.predictions.find((item) => item.id === request.params.id && item.userId === request.user.id)
     : await getPersistentGameResult(request.params.id, request.user.id)
+  if (!demoMode && prediction?.status === 'pending') {
+    await settleExpiredGameRound(GAME_COLORS)
+    prediction = await getPersistentGameResult(request.params.id, request.user.id)
+  }
   if (!prediction) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Game result not found' } })
   const round = demoMode ? state.rounds.find((item) => item.id === prediction.roundId) : null
   const data = demoMode
@@ -1109,6 +1130,11 @@ app.get('/api/game/predictions/:id/result', { preHandler: requireAuth }, async (
       roundStatus: round?.status ?? null,
     }
     : prediction
+  if (data.status === 'won' && !demoMode) {
+    const wallet = await getPersistentDiamondWallet(request.user.id)
+    if (!wallet) throw new Error('DIAMOND_WALLET_NOT_FOUND')
+    data.diamondBalance = wallet.balance
+  }
   return { success: true, data }
 })
 app.get('/api/leaderboard', async (request) => {

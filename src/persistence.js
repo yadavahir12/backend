@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { pool, withTransaction } from './db.js'
-import { generateFairGameResult } from './gameRules.js'
+import { calculateDiamondWinReward, generateFairGameResult } from './gameRules.js'
 import { normalizeMobileNumber } from './mobileNumber.js'
 
 export function mapUser(row) {
@@ -35,6 +35,18 @@ export function mapWallet(row) {
   return {
     userId: row.user_id ?? row.userId,
     balance: row.balance,
+    createdAt: row.created_at ?? row.createdAt,
+    updatedAt: row.updated_at ?? row.updatedAt,
+  }
+}
+
+export function mapDiamondWallet(row) {
+  if (!row) return null
+  const balance = Number(row.balance)
+  if (!Number.isSafeInteger(balance) || balance < 0) throw new Error('INVALID_DIAMOND_WALLET_BALANCE')
+  return {
+    userId: row.user_id ?? row.userId,
+    balance,
     createdAt: row.created_at ?? row.createdAt,
     updatedAt: row.updated_at ?? row.updatedAt,
   }
@@ -127,6 +139,9 @@ export function mapPrediction(row) {
     virtualCoinAmount: row.virtual_coin_amount ?? row.virtualCoinAmount,
     status: row.status,
     reward: row.reward ?? 0,
+    ...(row.diamond_reward === undefined && row.diamondReward === undefined
+      ? {}
+      : { diamondReward: Number(row.diamond_reward ?? row.diamondReward) }),
     createdAt: row.created_at ?? row.createdAt,
     ...(result === undefined ? {} : { result }),
     ...(roundStatus === undefined ? {} : { roundStatus }),
@@ -165,6 +180,11 @@ export async function createUser({ id = randomUUID(), username, email = null, mo
       `INSERT INTO coin_wallets (user_id, balance)
        VALUES ($1, 120)
        RETURNING user_id, balance, created_at, updated_at`,
+      [user.id],
+    )
+    await client.query(
+      `INSERT INTO diamond_wallets (user_id, balance)
+       VALUES ($1, 0)`,
       [user.id],
     )
     await client.query(
@@ -312,6 +332,15 @@ export async function getWallet(userId, database = pool) {
     [userId],
   )
   return mapWallet(result.rows[0])
+}
+
+export async function getDiamondWallet(userId, database = pool) {
+  const result = await database.query(
+    `SELECT user_id, balance, created_at, updated_at
+     FROM diamond_wallets WHERE user_id = $1`,
+    [userId],
+  )
+  return mapDiamondWallet(result.rows[0])
 }
 
 export async function getWalletTransactions(userId, database = pool) {
@@ -586,18 +615,77 @@ async function settleRound(client, round, colors) {
     [round.id, result],
   )
   if (!completed.rows[0]) return null
+  const winners = await client.query(
+    `SELECT id, user_id, virtual_coin_amount
+     FROM game_predictions
+     WHERE round_id = $1 AND status = 'pending' AND selected_color = $2
+     ORDER BY id
+     FOR UPDATE`,
+    [round.id, result],
+  )
   await client.query(
     `UPDATE game_predictions
      SET status = CASE WHEN selected_color = $2 THEN 'won' ELSE 'lost' END
      WHERE round_id = $1 AND status = 'pending'`,
     [round.id, result],
   )
+  let unawardedWinningPredictions = 0
+  for (const winner of winners.rows) {
+    if (winner.user_id == null) {
+      unawardedWinningPredictions += 1
+      continue
+    }
+    await creditDiamondWin(client, winner)
+  }
   await client.query(
     `INSERT INTO audit_events (id, actor_id, action, entity_type, entity_id, metadata)
      VALUES ($1, NULL, 'game.round.result_generated', 'game_round', $2, $3::jsonb)`,
-    [randomUUID(), round.id, JSON.stringify({ result, algorithm: 'node:crypto.randomInt', colorCount: colors.length })],
+    [randomUUID(), round.id, JSON.stringify({
+      result,
+      algorithm: 'node:crypto.randomInt',
+      colorCount: colors.length,
+      unawardedWinningPredictions,
+    })],
   )
   return mapGameRound(completed.rows[0])
+}
+
+async function creditDiamondWin(client, prediction) {
+  const amount = calculateDiamondWinReward(Number(prediction.virtual_coin_amount))
+  const idempotencyKey = `game-win:${prediction.id}`
+  await client.query(
+    `INSERT INTO diamond_wallets (user_id, balance)
+     VALUES ($1, 0)
+     ON CONFLICT (user_id) DO NOTHING`,
+    [prediction.user_id],
+  )
+  const wallet = await client.query(
+    `SELECT user_id, balance
+     FROM diamond_wallets WHERE user_id = $1 FOR UPDATE`,
+    [prediction.user_id],
+  )
+  const currentBalance = Number(wallet.rows[0]?.balance)
+  if (!Number.isSafeInteger(currentBalance) || currentBalance < 0) {
+    throw new Error('INVALID_DIAMOND_WALLET_BALANCE')
+  }
+  const nextBalance = currentBalance + amount
+  if (!Number.isSafeInteger(nextBalance)) throw new Error('DIAMOND_BALANCE_LIMIT_EXCEEDED')
+  const transaction = await client.query(
+    `INSERT INTO diamond_transactions
+       (id, user_id, type, amount, balance_before, balance_after, reference_type, reference_id, idempotency_key)
+     VALUES ($1, $2, 'GAME_WIN', $3, $4, $5, 'game_prediction', $6, $7)
+     ON CONFLICT DO NOTHING
+     RETURNING id`,
+    [randomUUID(), prediction.user_id, amount, currentBalance, nextBalance, prediction.id, idempotencyKey],
+  )
+  if (!transaction.rows[0]) return false
+  await client.query(
+    `UPDATE diamond_wallets
+     SET balance = $2, updated_at = now()
+     WHERE user_id = $1`,
+    [prediction.user_id, nextBalance],
+  )
+  return true
 }
 
 export async function settleExpiredGameRound(colors, database = pool) {
@@ -800,9 +888,13 @@ export async function getGameHistory(userId, database = pool) {
   const result = await database.query(
     `SELECT gp.id, gp.user_id, gp.round_id, gr.round_number, gp.selected_color,
             gp.virtual_coin_amount, gp.status, gp.reward, gp.created_at,
-            gr.result AS round_result, gr.status AS round_status
+            gr.result AS round_result, gr.status AS round_status,
+            COALESCE(dt.amount, 0) AS diamond_reward
      FROM game_predictions gp
      JOIN game_rounds gr ON gr.id = gp.round_id
+     LEFT JOIN diamond_transactions dt
+       ON dt.user_id = gp.user_id AND dt.type = 'GAME_WIN'
+       AND dt.reference_type = 'game_prediction' AND dt.reference_id = gp.id::text
      WHERE gp.user_id = $1
      ORDER BY gp.created_at DESC`,
     [userId],
@@ -814,9 +906,13 @@ export async function getGameResult(predictionId, userId, database = pool) {
   const result = await database.query(
     `SELECT gp.id, gp.user_id, gp.round_id, gr.round_number, gp.selected_color,
             gp.virtual_coin_amount, gp.status, gp.reward, gp.created_at,
-            gr.result AS round_result, gr.status AS round_status
+            gr.result AS round_result, gr.status AS round_status,
+            COALESCE(dt.amount, 0) AS diamond_reward
      FROM game_predictions gp
      JOIN game_rounds gr ON gr.id = gp.round_id
+     LEFT JOIN diamond_transactions dt
+       ON dt.user_id = gp.user_id AND dt.type = 'GAME_WIN'
+       AND dt.reference_type = 'game_prediction' AND dt.reference_id = gp.id::text
      WHERE gp.id = $1 AND gp.user_id = $2`,
     [predictionId, userId],
   )
