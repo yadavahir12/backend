@@ -28,6 +28,7 @@ import {
   isGroupMember,
   getNotifications,
   getPersistentLeaderboard,
+  getDiamondActivityLeaderboard,
   getUserById,
   getUserByLogin,
   getWallet,
@@ -1151,6 +1152,35 @@ test('reads game history and persistent leaderboard statistics', async () => {
   const statsDatabase = createFakePool([{ id: 'user-id', username: 'player', wins: 2, games: 5 }])
   assert.deepEqual(await getPersistentLeaderboard('total_wins', statsDatabase), [{ id: 'user-id', username: 'player', wins: 2, games: 5 }])
   assert.match(statsDatabase.calls[0].text, /FILTER \(WHERE gp\.status = 'won'\)/)
+})
+
+test('ranks Diamond activity independently for each leaderboard period', async () => {
+  for (const [period, expectedFilter] of [
+    ['daily', /Asia\/Kolkata/],
+    ['weekly', /interval '7 days'/],
+    ['monthly', /interval '30 days'/],
+  ]) {
+    const database = createFakePool([{ id: 'user-id', username: 'player', points: '25' }])
+    assert.deepEqual(await getDiamondActivityLeaderboard(period, database), [
+      { id: 'user-id', username: 'player', points: '25' },
+    ])
+    assert.match(database.calls[0].text, /sum\(dt\.amount\)/i)
+    assert.match(database.calls[0].text, expectedFilter)
+    assert.match(database.calls[0].text, /ORDER BY points DESC/)
+  }
+
+  const allTimeDatabase = createFakePool([{ id: 'user-id', username: 'player', points: '125' }])
+  assert.deepEqual(await getDiamondActivityLeaderboard('all_time', allTimeDatabase), [
+    { id: 'user-id', username: 'player', points: '125' },
+  ])
+  assert.match(allTimeDatabase.calls[0].text, /diamond_wallets dw ON dw\.user_id = u\.id/)
+  assert.match(allTimeDatabase.calls[0].text, /dw\.balance/)
+
+  const invalidPeriodDatabase = createFakePool([])
+  await assert.rejects(getDiamondActivityLeaderboard('invalid', invalidPeriodDatabase), {
+    message: 'INVALID_LEADERBOARD_PERIOD',
+  })
+  assert.equal(invalidPeriodDatabase.calls.length, 0)
 })
 
 test('persists idempotent follows and scopes status and removal to the authenticated follower', async () => {

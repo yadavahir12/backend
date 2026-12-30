@@ -48,6 +48,7 @@ import {
   adjustWallet as adjustPersistentWallet,
   getNotifications as getPersistentNotifications,
   getPersistentLeaderboard,
+  getDiamondActivityLeaderboard,
   getGroup as getPersistentGroup,
   getGroups as getPersistentGroups,
   getGroupIdsForUser as getPersistentGroupIdsForUser,
@@ -1156,7 +1157,45 @@ app.get('/api/game/predictions/:id/result', { preHandler: requireAuth }, async (
   }
   return { success: true, data }
 })
-app.get('/api/leaderboard', async (request) => {
+app.get('/api/leaderboard', async (request, reply) => {
+  if (request.query.metric === 'diamonds') {
+    reply.header('Cache-Control', 'no-store')
+    const period = request.query.period ?? 'all_time'
+    if (!['daily', 'weekly', 'monthly', 'all_time'].includes(period)) {
+      return reply.code(400).send({
+        success: false,
+        error: { code: 'INVALID_LEADERBOARD_PERIOD', message: 'Leaderboard period is invalid' },
+      })
+    }
+    if (demoMode) {
+      return reply.code(503).send({
+        success: false,
+        error: { code: 'DATABASE_REQUIRED', message: 'A persistent database is required for Diamond activity rankings.' },
+      })
+    }
+    const rows = await getDiamondActivityLeaderboard(period)
+    return {
+      success: true,
+      data: rows.map((row, index) => {
+        const points = Number(row.points)
+        if (!Number.isSafeInteger(points) || points < 0) throw new Error('INVALID_DIAMOND_LEADERBOARD_POINTS')
+        return {
+          user: {
+            id: row.id,
+            username: row.username,
+            displayName: row.display_name || row.username,
+            avatarUrl: row.avatar_url,
+            level: row.level || 1,
+          },
+          points,
+          rank: index + 1,
+          metric: 'diamond_activity_points',
+          period,
+        }
+      }),
+    }
+  }
+
   if (request.query.metric === 'coins') {
     if (!demoMode) {
       const rows = await getPersistentLeaderboard('coins')

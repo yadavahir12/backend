@@ -1063,6 +1063,44 @@ export async function getPersistentLeaderboard(metric, database = pool) {
   return result.rows
 }
 
+export async function getDiamondActivityLeaderboard(period, database = pool) {
+  if (period === 'all_time') {
+    const result = await database.query(
+      `SELECT u.id, u.username, p.display_name, p.avatar_url, p.level,
+              COALESCE(dw.balance, 0)::bigint AS points
+       FROM users u
+       LEFT JOIN profiles p ON p.user_id = u.id
+       LEFT JOIN diamond_wallets dw ON dw.user_id = u.id
+       WHERE u.status = 'active'
+       ORDER BY points DESC, u.created_at ASC`,
+    )
+    return result.rows
+  }
+
+  const periodFilter = {
+    daily: `dt.created_at >= (date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') AT TIME ZONE 'Asia/Kolkata')
+      AND dt.created_at < ((date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') + interval '1 day') AT TIME ZONE 'Asia/Kolkata')`,
+    weekly: `dt.created_at >= now() - interval '7 days'
+      AND dt.created_at < now()`,
+    monthly: `dt.created_at >= now() - interval '30 days'
+      AND dt.created_at < now()`,
+  }[period]
+  if (!periodFilter) throw new Error('INVALID_LEADERBOARD_PERIOD')
+
+  const result = await database.query(
+    `SELECT u.id, u.username, p.display_name, p.avatar_url, p.level,
+            COALESCE(sum(dt.amount), 0)::bigint AS points
+     FROM users u
+     LEFT JOIN profiles p ON p.user_id = u.id
+     LEFT JOIN diamond_transactions dt
+       ON dt.user_id = u.id AND ${periodFilter}
+     WHERE u.status = 'active'
+     GROUP BY u.id, p.display_name, p.avatar_url, p.level
+     ORDER BY points DESC, u.created_at ASC`,
+  )
+  return result.rows
+}
+
 export async function getAdminStats(database = pool) {
   const result = await database.query(
     `SELECT
