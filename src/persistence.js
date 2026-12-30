@@ -649,7 +649,7 @@ async function settleRound(client, round, colors) {
   )
   await client.query(
     `INSERT INTO android_game_result_notification_outbox (user_id, round_id, result)
-     SELECT DISTINCT user_id, $1, $2
+     SELECT DISTINCT user_id, $1::uuid, $2
      FROM game_predictions
      WHERE round_id = $1 AND user_id IS NOT NULL
      ON CONFLICT (user_id, round_id) DO NOTHING`,
