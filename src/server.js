@@ -623,6 +623,9 @@ app.get('/api/wallet', { preHandler: requireAuth }, async (request) => ({
     : await getPersistentWallet(request.user.id),
 }))
 app.get('/api/diamonds/wallet', { preHandler: requireAuth }, async (request, reply) => {
+  reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
+  reply.header('Pragma', 'no-cache')
+  reply.header('Expires', '0')
   if (demoMode) {
     return reply.code(503).send({
       success: false,
@@ -1107,11 +1110,20 @@ app.post('/api/game/rounds/:id/predictions', { preHandler: requireAuth }, async 
   void publishOwnerDashboardUpdate()
   return reply.code(201).send({ success: true, data: prediction })
 })
-app.get('/api/games/history', { preHandler: requireAuth }, async (request) => ({
-  success: true,
-  data: demoMode ? state.predictions.filter((item) => item.userId === request.user.id) : await getGameHistory(request.user.id),
-}))
+app.get('/api/games/history', { preHandler: requireAuth }, async (request, reply) => {
+  reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
+  reply.header('Pragma', 'no-cache')
+  reply.header('Expires', '0')
+  if (!demoMode) await settleExpiredGameRound(GAME_COLORS)
+  return {
+    success: true,
+    data: demoMode ? state.predictions.filter((item) => item.userId === request.user.id) : await getGameHistory(request.user.id),
+  }
+})
 app.get('/api/game/predictions/:id/result', { preHandler: requireAuth }, async (request, reply) => {
+  reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
+  reply.header('Pragma', 'no-cache')
+  reply.header('Expires', '0')
   if (!isUuid(request.params.id)) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Game result not found' } })
   let prediction = demoMode
     ? state.predictions.find((item) => item.id === request.params.id && item.userId === request.user.id)
