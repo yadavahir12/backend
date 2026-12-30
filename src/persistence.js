@@ -647,6 +647,14 @@ async function settleRound(client, round, colors) {
       unawardedWinningPredictions,
     })],
   )
+  await client.query(
+    `INSERT INTO android_game_result_notification_outbox (user_id, round_id, result)
+     SELECT DISTINCT user_id, $1, $2
+     FROM game_predictions
+     WHERE round_id = $1 AND user_id IS NOT NULL
+     ON CONFLICT (user_id, round_id) DO NOTHING`,
+    [round.id, result],
+  )
   return mapGameRound(completed.rows[0])
 }
 
@@ -702,6 +710,61 @@ export async function settleExpiredGameRound(colors, database = pool) {
     if (!expired.rows[0]) return null
     return settleRound(client, expired.rows[0], colors)
   }, database)
+}
+
+export async function claimAndroidGameResultNotifications(limit = 50, database = pool) {
+  return withTransaction(async (client) => {
+    const result = await client.query(
+      `WITH candidates AS (
+         SELECT n.id
+         FROM android_game_result_notification_outbox n
+         JOIN game_rounds gr ON gr.id = n.round_id
+         WHERE gr.status = 'completed'
+           AND gr.result IS NOT NULL
+           AND gr.result = n.result
+           AND n.available_at <= now()
+           AND (n.status = 'pending' OR (n.status = 'processing' AND n.locked_until <= now()))
+         ORDER BY n.created_at
+         LIMIT $1
+         FOR UPDATE OF n SKIP LOCKED
+       )
+       UPDATE android_game_result_notification_outbox n
+       SET status = 'processing',
+           attempts = n.attempts + 1,
+           locked_until = now() + interval '2 minutes',
+           updated_at = now()
+       FROM candidates c, game_rounds gr
+       WHERE n.id = c.id AND gr.id = n.round_id
+       RETURNING n.id, n.user_id, n.round_id, n.result, gr.round_number`,
+      [limit],
+    )
+    return result.rows
+  }, database)
+}
+
+export async function markAndroidGameResultNotificationSent(notificationId, database = pool) {
+  const result = await database.query(
+    `UPDATE android_game_result_notification_outbox
+     SET status = 'sent', delivered_at = now(), locked_until = NULL, updated_at = now()
+     WHERE id = $1 AND status = 'processing'
+     RETURNING id`,
+    [notificationId],
+  )
+  if (!result.rows[0]) throw new Error('ANDROID_GAME_RESULT_NOTIFICATION_CLAIM_LOST')
+}
+
+export async function retryAndroidGameResultNotification(notificationId, database = pool) {
+  const result = await database.query(
+    `UPDATE android_game_result_notification_outbox
+     SET status = 'pending',
+         available_at = now() + LEAST(interval '5 minutes', interval '5 seconds' * power(2, LEAST(attempts - 1, 6))),
+         locked_until = NULL,
+         updated_at = now()
+     WHERE id = $1 AND status = 'processing'
+     RETURNING id`,
+    [notificationId],
+  )
+  if (!result.rows[0]) throw new Error('ANDROID_GAME_RESULT_NOTIFICATION_CLAIM_LOST')
 }
 
 export async function getGameRound(roundId, database = pool) {

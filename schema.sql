@@ -45,9 +45,26 @@ CREATE TABLE IF NOT EXISTS android_device_tokens (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS android_game_result_notification_outbox (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  round_id UUID NOT NULL REFERENCES game_rounds(id) ON DELETE CASCADE,
+  result TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'sent')),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  available_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  locked_until TIMESTAMPTZ,
+  delivered_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (user_id, round_id)
+);
 CREATE TABLE IF NOT EXISTS audit_events (id UUID PRIMARY KEY, actor_id UUID REFERENCES users(id), action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 CREATE INDEX IF NOT EXISTS messages_group_created_idx ON messages(group_id, created_at);
 CREATE INDEX IF NOT EXISTS voice_room_seats_expiry_idx ON voice_room_seats(expires_at);
 CREATE INDEX IF NOT EXISTS predictions_round_idx ON game_predictions(round_id);
 CREATE INDEX IF NOT EXISTS notifications_user_read_idx ON notifications(user_id, read_at);
 CREATE INDEX IF NOT EXISTS android_device_tokens_user_id_idx ON android_device_tokens(user_id);
+CREATE INDEX IF NOT EXISTS android_game_result_notification_outbox_pending_idx
+  ON android_game_result_notification_outbox(available_at, created_at)
+  WHERE status IN ('pending', 'processing');

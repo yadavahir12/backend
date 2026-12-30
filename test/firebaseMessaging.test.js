@@ -60,3 +60,26 @@ test('an empty Android token list avoids Firebase initialization', async () => {
     removedTokenCount: 0,
   })
 })
+
+test('Android notification tags remain scoped to callers that request them', async () => {
+  let message
+  await sendAndroidNotification(['device-token'], {
+    title: 'Title',
+    body: 'Body',
+    data: { notificationId: 'notification-id' },
+  }, {
+    messaging: {
+      async sendEachForMulticast(value) {
+        message = value
+        return { responses: [{ success: true }], successCount: 1, failureCount: 0 }
+      },
+    },
+    async deleteTokens() { return 0 },
+    androidNotificationTag: 'notification-id',
+  })
+
+  assert.deepEqual(message.android, {
+    priority: 'high',
+    notification: { tag: 'notification-id' },
+  })
+})

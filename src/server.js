@@ -21,6 +21,7 @@ import {
   removeAndroidDeviceToken,
 } from './androidDeviceTokens.js'
 import { inspectFirebaseAdminInitialization, sendAndroidNotification } from './firebaseMessaging.js'
+import { sendPendingAndroidGameResultNotifications } from './androidGameResultNotifications.js'
 import { registerFcmRoutes } from './fcmRoutes.js'
 import {
   createUser,
@@ -1071,8 +1072,10 @@ app.get('/api/game/rounds/current', async () => {
   const finalized = demoMode
     ? settleDemoRound(state.rounds.slice().reverse().find((item) => item.status === 'active'))
     : await settleExpiredGameRound(GAME_COLORS)
+  const currentRound = demoMode ? getDemoCurrentRound() : await getCurrentGameRound(GAME_COLORS)
+  if (!demoMode) await sendPendingAndroidGameResultNotifications({ logger: app.log })
   if (finalized) void publishOwnerDashboardUpdate()
-  return { success: true, data: demoMode ? getDemoCurrentRound() : await getCurrentGameRound(GAME_COLORS) }
+  return { success: true, data: currentRound }
 })
 app.post('/api/game/rounds/:id/predictions', { preHandler: requireAuth }, async (request, reply) => {
   const amount = Number(request.body?.amount)
@@ -1114,7 +1117,10 @@ app.get('/api/games/history', { preHandler: requireAuth }, async (request, reply
   reply.header('Cache-Control', 'no-store, no-cache, must-revalidate, private')
   reply.header('Pragma', 'no-cache')
   reply.header('Expires', '0')
-  if (!demoMode) await settleExpiredGameRound(GAME_COLORS)
+  if (!demoMode) {
+    await settleExpiredGameRound(GAME_COLORS)
+    await sendPendingAndroidGameResultNotifications({ logger: app.log })
+  }
   return {
     success: true,
     data: demoMode ? state.predictions.filter((item) => item.userId === request.user.id) : await getGameHistory(request.user.id),
@@ -1130,6 +1136,7 @@ app.get('/api/game/predictions/:id/result', { preHandler: requireAuth }, async (
     : await getPersistentGameResult(request.params.id, request.user.id)
   if (!demoMode && prediction?.status === 'pending') {
     await settleExpiredGameRound(GAME_COLORS)
+    await sendPendingAndroidGameResultNotifications({ logger: app.log })
     prediction = await getPersistentGameResult(request.params.id, request.user.id)
   }
   if (!prediction) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Game result not found' } })
@@ -1533,6 +1540,7 @@ const roundSettlementInterval = setInterval(async () => {
     const completed = demoMode
       ? settleDemoRound(state.rounds.slice().reverse().find((item) => item.status === 'active'))
       : await settleExpiredGameRound(GAME_COLORS)
+    if (!demoMode) await sendPendingAndroidGameResultNotifications({ logger: app.log })
     if (completed) await publishOwnerDashboardUpdate()
   } catch (error) {
     app.log.error(error, 'Unable to settle an expired game round')

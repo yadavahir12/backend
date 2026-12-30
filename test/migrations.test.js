@@ -9,6 +9,7 @@ const voiceRoomMigration = await readFile(new URL('../migrations/20261219_add_vo
 const androidDeviceTokensMigration = await readFile(new URL('../migrations/20261226_add_android_device_tokens.sql', import.meta.url), 'utf8')
 const mobileNumberMigration = await readFile(new URL('../migrations/20261229_add_mobile_number_auth.sql', import.meta.url), 'utf8')
 const diamondWalletMigration = await readFile(new URL('../migrations/20261230_add_diamond_wallets.sql', import.meta.url), 'utf8')
+const androidGameResultNotificationMigration = await readFile(new URL('../migrations/20261230_add_android_game_result_notification_outbox.sql', import.meta.url), 'utf8')
 
 test('message reply migration matches UUID message IDs and preserves existing messages', () => {
   assert.match(schema, /CREATE TABLE IF NOT EXISTS messages\s*\(\s*id UUID PRIMARY KEY/)
@@ -69,4 +70,13 @@ test('Diamond wallet migration creates zero-balance accounts and idempotent win 
   assert.match(diamondWalletMigration, /UNIQUE \(user_id, type, reference_type, reference_id\)/)
   assert.match(diamondWalletMigration, /SELECT id, 0\s+FROM users\s+ON CONFLICT \(user_id\) DO NOTHING/)
   assert.doesNotMatch(diamondWalletMigration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i)
+})
+
+test('Android game-result notification outbox deduplicates per user and round and supports retries', () => {
+  assert.match(schema, /CREATE TABLE IF NOT EXISTS android_game_result_notification_outbox/)
+  assert.match(androidGameResultNotificationMigration, /UNIQUE \(user_id, round_id\)/)
+  assert.match(androidGameResultNotificationMigration, /status TEXT NOT NULL DEFAULT 'pending'/)
+  assert.match(androidGameResultNotificationMigration, /locked_until TIMESTAMPTZ/)
+  assert.match(androidGameResultNotificationMigration, /WHERE status IN \('pending', 'processing'\)/)
+  assert.doesNotMatch(androidGameResultNotificationMigration, /\bDROP\s+TABLE\b|\bTRUNCATE\b|\bDELETE\s+FROM\b/i)
 })

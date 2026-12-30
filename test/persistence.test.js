@@ -32,6 +32,7 @@ import {
   getUserByLogin,
   getWallet,
   getWalletTransactions,
+  claimAndroidGameResultNotifications,
   joinGroup,
   markNotificationsRead,
   pauseGameRound,
@@ -845,10 +846,31 @@ test('settles an expired round once with a server-generated color and audits the
   assert.match(database.calls[5].text, /UPDATE game_predictions/)
   assert.match(database.calls[6].text, /game\.round\.result_generated/)
   assert.equal(database.calls[6].values[2].includes('"algorithm":"node:crypto.randomInt"'), true)
+  assert.match(database.calls[7].text, /SELECT DISTINCT user_id, \$1, \$2/)
+  assert.match(database.calls[7].text, /ON CONFLICT \(user_id, round_id\) DO NOTHING/)
+  assert.equal(database.calls.at(-1).text, 'COMMIT')
 
   const alreadySettled = createFakePool([undefined, undefined])
   assert.equal(await settleExpiredGameRound(['Red', 'Green', 'Violet'], alreadySettled), null)
   assert.equal(alreadySettled.calls.some(({ text }) => text.includes('game.round.result_generated')), false)
+})
+
+test('claims only committed matching game-result notification outbox rows', async () => {
+  const database = createFakePool([[{ id: 'outbox-id', user_id: 'user-id', round_id: 'round-id', result: 'Red', round_number: 2050 }]])
+  const notifications = await claimAndroidGameResultNotifications(20, database)
+
+  assert.deepEqual(notifications, [{
+    id: 'outbox-id',
+    user_id: 'user-id',
+    round_id: 'round-id',
+    result: 'Red',
+    round_number: 2050,
+  }])
+  const claim = database.calls.find(({ text }) => text.includes('WITH candidates'))
+  assert.match(claim.text, /gr\.status = 'completed'/)
+  assert.match(claim.text, /gr\.result = n\.result/)
+  assert.match(claim.text, /FOR UPDATE OF n SKIP LOCKED/)
+  assert.equal(database.calls.at(-1).text, 'COMMIT')
 })
 
 test('credits the exact rounded-up Diamond win reward atomically and skips duplicate ledger credits', async () => {
