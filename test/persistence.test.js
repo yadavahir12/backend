@@ -31,6 +31,7 @@ import {
   getDiamondActivityLeaderboard,
   getUserById,
   getUserByLogin,
+  getVoiceRoomSeats,
   getWallet,
   getWalletTransactions,
   claimAndroidGameResultNotifications,
@@ -760,10 +761,11 @@ test('soft-deletes a message only for its original sender', async () => {
   assert.equal(unauthorizedDatabase.calls.at(-1).text, 'ROLLBACK')
 })
 
-test('returns only public profile fields and follower counts', async () => {
+test('returns public profile fields, follower counts, and server-derived frame eligibility', async () => {
   const database = createFakePool([{
     id: 'user-id',
     username: 'player',
+    email: 'owner@example.test',
     display_name: 'Player Name',
     bio: 'Hello',
     avatar_url: 'https://example.test/avatar.png',
@@ -772,8 +774,8 @@ test('returns only public profile fields and follower counts', async () => {
     followers: 12,
     following: 8,
   }])
-  assert.deepEqual(await getProfileByUsername('player', database), {
-    user: { id: 'user-id', username: 'player', displayName: 'Player Name' },
+  assert.deepEqual(await getProfileByUsername('player', database, 'owner@example.test'), {
+    user: { id: 'user-id', username: 'player', displayName: 'Player Name', hasOwnerFrame: true },
     profile: {
       userId: 'user-id',
       displayName: 'Player Name',
@@ -785,6 +787,20 @@ test('returns only public profile fields and follower counts', async () => {
       following: 8,
     },
   })
+})
+
+test('voice seats expose frame eligibility without exposing account email', async () => {
+  const database = createFakePool([
+    [],
+    [
+      { seat_number: 1, user_id: 'owner-id', username: 'renamed', email: 'owner@example.test', display_name: 'Player', avatar_url: null, muted: false },
+      { seat_number: 2, user_id: 'other-id', username: 'owner@example.test', email: 'other@example.test', display_name: 'Owner', avatar_url: null, muted: true },
+    ],
+  ])
+  assert.deepEqual(await getVoiceRoomSeats('room-id', database, 'owner@example.test'), [
+    { seatNumber: 1, userId: 'owner-id', username: 'renamed', displayName: 'Player', avatarUrl: null, hasOwnerFrame: true, muted: false, speaking: false },
+    { seatNumber: 2, userId: 'other-id', username: 'owner@example.test', displayName: 'Owner', avatarUrl: null, hasOwnerFrame: false, muted: true, speaking: false },
+  ])
 })
 
 test('returns the active persisted round or creates the next round safely', async () => {

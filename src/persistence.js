@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { pool, withTransaction } from './db.js'
 import { calculateDiamondWinReward, generateFairGameResult } from './gameRules.js'
 import { normalizeMobileNumber } from './mobileNumber.js'
+import { matchesOwnerEmail } from './ownerAccess.js'
 
 export function mapUser(row) {
   if (!row) return null
@@ -262,9 +263,9 @@ export async function getMyProfile(userId, database = pool) {
   }
 }
 
-export async function getProfileByUsername(username, database = pool) {
+export async function getProfileByUsername(username, database = pool, configuredOwnerEmail) {
   const userResult = await database.query(
-    `SELECT u.id, u.username, p.display_name, p.bio, p.avatar_url, p.level, p.experience,
+    `SELECT u.id, u.username, u.email, p.display_name, p.bio, p.avatar_url, p.level, p.experience,
             (SELECT count(*)::int FROM follows f WHERE f.following_id = u.id) AS followers,
             (SELECT count(*)::int FROM follows f WHERE f.follower_id = u.id) AS following
      FROM users u
@@ -275,7 +276,12 @@ export async function getProfileByUsername(username, database = pool) {
   const user = userResult.rows[0]
   if (!user) return null
   return {
-    user: { id: user.id, username: user.username, displayName: user.display_name },
+    user: {
+      id: user.id,
+      username: user.username,
+      displayName: user.display_name,
+      hasOwnerFrame: matchesOwnerEmail(user.email, configuredOwnerEmail),
+    },
     profile: {
       userId: user.id,
       displayName: user.display_name || user.username,
@@ -1038,7 +1044,7 @@ export async function markNotificationsRead(userId, database = pool) {
 export async function getPersistentLeaderboard(metric, database = pool) {
   if (metric === 'coins') {
     const result = await database.query(
-      `SELECT u.id, u.username, p.display_name, p.avatar_url, p.level,
+      `SELECT u.id, u.username, u.email, p.display_name, p.avatar_url, p.level,
               COALESCE(w.balance, 0)::int AS coins
        FROM users u
        LEFT JOIN profiles p ON p.user_id = u.id
@@ -1066,7 +1072,7 @@ export async function getPersistentLeaderboard(metric, database = pool) {
 export async function getDiamondActivityLeaderboard(period, database = pool) {
   if (period === 'all_time') {
     const result = await database.query(
-      `SELECT u.id, u.username, p.display_name, p.avatar_url, p.level,
+      `SELECT u.id, u.username, u.email, p.display_name, p.avatar_url, p.level,
               COALESCE(dw.balance, 0)::bigint AS points
        FROM users u
        LEFT JOIN profiles p ON p.user_id = u.id
@@ -1088,7 +1094,7 @@ export async function getDiamondActivityLeaderboard(period, database = pool) {
   if (!periodFilter) throw new Error('INVALID_LEADERBOARD_PERIOD')
 
   const result = await database.query(
-    `SELECT u.id, u.username, p.display_name, p.avatar_url, p.level,
+    `SELECT u.id, u.username, u.email, p.display_name, p.avatar_url, p.level,
             COALESCE(sum(dt.amount), 0)::bigint AS points
      FROM users u
      LEFT JOIN profiles p ON p.user_id = u.id
@@ -1185,10 +1191,10 @@ export async function getGroupIdsForUser(userId, database = pool) {
   return result.rows.map((row) => row.group_id)
 }
 
-export async function getVoiceRoomSeats(groupId, database = pool) {
+export async function getVoiceRoomSeats(groupId, database = pool, configuredOwnerEmail) {
   await database.query('DELETE FROM voice_room_seats WHERE group_id = $1 AND expires_at <= now()', [groupId])
   const result = await database.query(
-    `SELECT s.seat_number, s.user_id, s.muted, u.username,
+    `SELECT s.seat_number, s.user_id, s.muted, u.username, u.email,
             COALESCE(p.display_name, u.username) AS display_name, p.avatar_url
      FROM voice_room_seats s
      JOIN users u ON u.id = s.user_id AND u.status = 'active'
@@ -1203,6 +1209,7 @@ export async function getVoiceRoomSeats(groupId, database = pool) {
     username: row.username,
     displayName: row.display_name,
     avatarUrl: row.avatar_url || null,
+    hasOwnerFrame: matchesOwnerEmail(row.email, configuredOwnerEmail),
     muted: row.muted,
     speaking: false,
   }))

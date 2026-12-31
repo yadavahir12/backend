@@ -100,7 +100,8 @@ pool?.on('error', (error) => {
 
 const now = () => new Date().toISOString()
 const isUuid = (value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
-const publicUser = (user) => ({ id: user.id, username: user.username, email: user.email, role: user.role, status: user.status, displayName: user.displayName })
+const hasOwnerFrame = (user) => matchesOwnerEmail(user?.email, config.OWNER_EMAIL)
+const publicUser = (user) => ({ id: user.id, username: user.username, email: user.email, role: user.role, status: user.status, displayName: user.displayName, hasOwnerFrame: hasOwnerFrame(user) })
 const demoPlayer = { name: 'Alex Morgan', username: '@alexm', coins: 1250, level: 18, currentXp: 720, wins: 142, gamesPlayed: 180 }
 function issueToken(user) {
   return jwt.sign({ sub: user.id, role: user.role }, config.JWT_SECRET, { expiresIn: '7d' })
@@ -360,7 +361,7 @@ function pruneDemoSeats(groupId) {
 }
 
 async function getVoiceSeats(groupId) {
-  if (!demoMode) return getVoiceRoomSeats(groupId)
+  if (!demoMode) return getVoiceRoomSeats(groupId, undefined, config.OWNER_EMAIL)
   pruneDemoSeats(groupId)
   return Array.from({ length: 8 }, (_, index) => {
     const seatNumber = index + 1
@@ -374,6 +375,7 @@ async function getVoiceSeats(groupId) {
       username: user?.username || 'Player',
       displayName: profile?.displayName || user?.displayName || user?.username || 'Player',
       avatarUrl: profile?.avatarUrl || null,
+      hasOwnerFrame: hasOwnerFrame(user),
       muted: seat.muted,
       speaking: Boolean(speakingUsers.get(groupId)?.has(seat.userId)),
     }
@@ -531,15 +533,18 @@ app.get('/api/users/me', { preHandler: requireAuth }, async (request) => ({
   success: true,
   data: { ...publicUser(request.user), isOwnerAdmin: matchesOwnerEmail(request.user.email, config.OWNER_EMAIL) },
 }))
-app.get('/api/users/me/profile', { preHandler: requireAuth }, async (request) => ({
-  success: true,
-  data: demoMode
+app.get('/api/users/me/profile', { preHandler: requireAuth }, async (request) => {
+  const data = demoMode
     ? { user: publicUser(request.user), profile: state.profiles.find((item) => item.userId === request.user.id), wallet: state.wallets.find((item) => item.userId === request.user.id) }
-    : await getMyProfile(request.user.id),
-}))
+    : await getMyProfile(request.user.id)
+  return {
+    success: true,
+    data: data && { ...data, user: { ...data.user, hasOwnerFrame: hasOwnerFrame(request.user) } },
+  }
+})
 app.get('/api/users/:username/profile', async (request, reply) => {
   if (!demoMode) {
-    const profile = await getProfileByUsername(request.params.username)
+    const profile = await getProfileByUsername(request.params.username, undefined, config.OWNER_EMAIL)
     if (!profile) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'User not found' } })
     return { success: true, data: profile }
   }
@@ -549,7 +554,7 @@ app.get('/api/users/:username/profile', async (request, reply) => {
   return {
     success: true,
     data: {
-      user: { id: user.id, username: user.username, displayName: user.displayName },
+      user: { id: user.id, username: user.username, displayName: user.displayName, hasOwnerFrame: hasOwnerFrame(user) },
       profile: {
         userId: user.id,
         displayName: profile?.displayName || user.displayName,
@@ -1186,6 +1191,7 @@ app.get('/api/leaderboard', async (request, reply) => {
             displayName: row.display_name || row.username,
             avatarUrl: row.avatar_url,
             level: row.level || 1,
+            hasOwnerFrame: hasOwnerFrame(row),
           },
           points,
           rank: index + 1,
@@ -1208,6 +1214,7 @@ app.get('/api/leaderboard', async (request, reply) => {
             displayName: row.display_name || row.username,
             avatarUrl: row.avatar_url,
             level: row.level || 1,
+            hasOwnerFrame: hasOwnerFrame(row),
           },
           coins: row.coins,
         }))),
@@ -1223,6 +1230,7 @@ app.get('/api/leaderboard', async (request, reply) => {
           displayName: profile?.displayName || user.displayName,
           avatarUrl: profile?.avatarUrl || null,
           level: profile?.level || 1,
+          hasOwnerFrame: hasOwnerFrame(user),
         },
         coins: wallet?.balance || 0,
       }
