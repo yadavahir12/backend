@@ -3,6 +3,7 @@ import { pool, withTransaction } from './db.js'
 import { calculateDiamondWinReward, generateFairGameResult } from './gameRules.js'
 import { normalizeMobileNumber } from './mobileNumber.js'
 import { matchesOwnerEmail } from './ownerAccess.js'
+import { toDirectMessageImageDataUrl } from './directMessageAttachments.js'
 
 export function mapUser(row) {
   if (!row) return null
@@ -13,6 +14,15 @@ export function mapUser(row) {
     role: row.role,
     status: row.status,
     displayName: row.display_name ?? row.displayName,
+  }
+}
+
+function mapDirectCurrentUser(row) {
+  return {
+    id: row.mine_user_id,
+    username: String(row.mine_username || '').replace(/^@/, '').toLowerCase(),
+    displayName: row.mine_display_name || row.mine_username,
+    avatarUrl: row.mine_avatar_url || null,
   }
 }
 
@@ -1441,4 +1451,361 @@ export async function deleteMessage({ messageId, groupId, senderId }, database =
     const result = await client.query(`${messageSelect} WHERE m.id = $1`, [messageId])
     return mapMessage(result.rows[0])
   }, database)
+}
+
+const directMessageSelect = `SELECT dm.id, dm.conversation_id, dm.sender_id, dm.client_message_id,
+       dm.text, dm.created_at, dm.delivered_at, dm.read_at, dm.deleted_at, dm.reply_to_message_id,
+       COALESCE(sp.display_name, su.username) AS sender_name, su.username AS sender_username,
+       sa.id AS attachment_id, sa.content_type AS attachment_content_type, sa.content AS attachment_content,
+       COALESCE(rp.display_name, ru.username) AS reply_sender_name,
+       r.text AS reply_text, r.deleted_at AS reply_deleted_at,
+       ra.content_type AS reply_attachment_content_type, ra.content AS reply_attachment_content,
+       ru.username AS reply_sender_username,
+       recipient.username AS recipient_username
+     FROM direct_messages dm
+     JOIN users su ON su.id = dm.sender_id
+     LEFT JOIN profiles sp ON sp.user_id = su.id
+     JOIN direct_conversation_participants recipient_member
+       ON recipient_member.conversation_id = dm.conversation_id AND recipient_member.user_id <> dm.sender_id
+     JOIN users recipient ON recipient.id = recipient_member.user_id
+     LEFT JOIN direct_message_attachments sa ON sa.message_id = dm.id
+     LEFT JOIN direct_messages r
+       ON r.id = dm.reply_to_message_id AND r.conversation_id = dm.conversation_id
+     LEFT JOIN users ru ON ru.id = r.sender_id
+     LEFT JOIN profiles rp ON rp.user_id = ru.id
+     LEFT JOIN direct_message_attachments ra ON ra.message_id = r.id`
+
+export function mapDirectMessage(row) {
+  if (!row) return null
+  const deletedAt = row.deleted_at ?? null
+  const imageDataUrl = deletedAt
+    ? null
+    : toDirectMessageImageDataUrl(row.attachment_content_type, row.attachment_content)
+  const replyDeletedAt = row.reply_deleted_at ?? null
+  const replyToMessageId = row.reply_to_message_id ?? null
+  return {
+    id: row.id,
+    clientMessageId: row.client_message_id,
+    conversationId: row.conversation_id,
+    senderId: row.sender_id,
+    senderUsername: String(row.sender_username || '').replace(/^@/, '').toLowerCase(),
+    senderName: row.sender_name || row.sender_username,
+    recipientUsername: String(row.recipient_username || '').replace(/^@/, '').toLowerCase(),
+    text: deletedAt ? '' : row.text,
+    imageDataUrl,
+    attachmentId: row.attachment_id ?? null,
+    attachmentType: imageDataUrl ? 'image' : null,
+    createdAt: row.created_at,
+    deliveredAt: row.delivered_at ?? null,
+    readAt: row.read_at ?? null,
+    deliveryStatus: row.read_at ? 'read' : row.delivered_at ? 'delivered' : 'sent',
+    deletedAt,
+    replyTo: replyToMessageId ? {
+      id: replyToMessageId,
+      senderName: row.reply_sender_name || row.reply_sender_username || '',
+      text: replyDeletedAt ? 'This message was deleted' : row.reply_text || '',
+      imageDataUrl: replyDeletedAt
+        ? null
+        : toDirectMessageImageDataUrl(row.reply_attachment_content_type, row.reply_attachment_content),
+      deletedAt: replyDeletedAt,
+    } : null,
+  }
+}
+
+function mapDirectOtherUser(row) {
+  return {
+    id: row.other_user_id,
+    username: String(row.other_username || '').replace(/^@/, '').toLowerCase(),
+    displayName: row.other_display_name || row.other_username,
+    avatarUrl: row.other_avatar_url || null,
+  }
+}
+
+const directConversationSelect = `SELECT c.id, c.created_at, c.updated_at,
+       mine.user_id AS mine_user_id, mine_user.username AS mine_username,
+       COALESCE(mine_profile.display_name, mine_user.username) AS mine_display_name,
+       mine_profile.avatar_url AS mine_avatar_url,
+       other_member.user_id AS other_user_id, other_user.username AS other_username,
+       COALESCE(other_profile.display_name, other_user.username) AS other_display_name,
+       other_profile.avatar_url AS other_avatar_url,
+       (SELECT count(*)::int FROM direct_messages unread
+        WHERE unread.conversation_id = c.id
+          AND unread.sender_id <> $1
+          AND unread.read_at IS NULL
+          AND unread.deleted_at IS NULL) AS unread_count,
+       latest.id AS last_message_id
+     FROM direct_conversations c
+     JOIN direct_conversation_participants mine
+       ON mine.conversation_id = c.id AND mine.user_id = $1
+     JOIN users mine_user ON mine_user.id = mine.user_id
+     LEFT JOIN profiles mine_profile ON mine_profile.user_id = mine_user.id
+     JOIN direct_conversation_participants other_member
+       ON other_member.conversation_id = c.id AND other_member.user_id <> $1
+     JOIN users other_user ON other_user.id = other_member.user_id
+     LEFT JOIN profiles other_profile ON other_profile.user_id = other_user.id
+     LEFT JOIN LATERAL (
+       SELECT id FROM direct_messages
+       WHERE conversation_id = c.id
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1
+     ) latest ON true`
+
+async function getDirectMessagesByIds(messageIds, database) {
+  if (!messageIds.length) return []
+  const result = await database.query(
+    `${directMessageSelect} WHERE dm.id = ANY($1::uuid[]) ORDER BY dm.created_at, dm.id`,
+    [messageIds],
+  )
+  return result.rows.map(mapDirectMessage)
+}
+
+export async function getDirectConversations(userId, database = pool) {
+  const result = await database.query(
+    `${directConversationSelect} ORDER BY c.updated_at DESC, c.id`,
+    [userId],
+  )
+  const lastMessages = await getDirectMessagesByIds(
+    result.rows.map((row) => row.last_message_id).filter(Boolean),
+    database,
+  )
+  const messagesByConversation = new Map(lastMessages.map((message) => [message.conversationId, message]))
+  return result.rows.map((row) => ({
+    id: row.id,
+    participants: [mapDirectCurrentUser(row), mapDirectOtherUser(row)],
+    otherUser: mapDirectOtherUser(row),
+    unreadCount: Number(row.unread_count),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastMessage: messagesByConversation.get(row.id) || null,
+  }))
+}
+
+export async function getDirectConversation(conversationId, userId, database = pool) {
+  const result = await database.query(
+    `${directConversationSelect} WHERE c.id = $2`,
+    [userId, conversationId],
+  )
+  const row = result.rows[0]
+  if (!row) return null
+  const lastMessages = await getDirectMessagesByIds(
+    row.last_message_id ? [row.last_message_id] : [],
+    database,
+  )
+  const otherUser = mapDirectOtherUser(row)
+  const currentUser = mapDirectCurrentUser(row)
+  return {
+    id: row.id,
+    participants: [currentUser, otherUser],
+    otherUser,
+    unreadCount: Number(row.unread_count),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    lastMessage: lastMessages[0] || null,
+  }
+}
+
+export async function isDirectConversationParticipant(conversationId, userId, database = pool) {
+  const result = await database.query(
+    `SELECT 1 FROM direct_conversation_participants
+     WHERE conversation_id = $1 AND user_id = $2`,
+    [conversationId, userId],
+  )
+  return Boolean(result.rows[0])
+}
+
+export async function getOrCreateDirectConversation({ id = randomUUID(), userId, recipientUsername }, database = pool) {
+  return withTransaction(async (client) => {
+    const recipientResult = await client.query(
+      `SELECT u.id FROM users u
+       WHERE lower(u.username) = lower($1) AND u.status = 'active'`,
+      [recipientUsername],
+    )
+    const recipientId = recipientResult.rows[0]?.id
+    if (!recipientId) return null
+    if (String(recipientId).toLowerCase() === String(userId).toLowerCase()) {
+      throw new Error('DIRECT_SELF_MESSAGING')
+    }
+
+    const [userAId, userBId] = [userId, recipientId].sort((left, right) => (
+      String(left).localeCompare(String(right))
+    ))
+    await client.query(
+      `INSERT INTO direct_conversations (id, user_a_id, user_b_id)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (user_a_id, user_b_id) DO NOTHING`,
+      [id, userAId, userBId],
+    )
+    const conversationResult = await client.query(
+      `SELECT id FROM direct_conversations WHERE user_a_id = $1 AND user_b_id = $2`,
+      [userAId, userBId],
+    )
+    const conversationId = conversationResult.rows[0].id
+    await client.query(
+      `INSERT INTO direct_conversation_participants (conversation_id, user_id)
+       VALUES ($1, $2), ($1, $3)
+       ON CONFLICT (conversation_id, user_id) DO NOTHING`,
+      [conversationId, userAId, userBId],
+    )
+    const conversation = await getDirectConversation(conversationId, userId, client)
+    return { conversation, created: conversationId === id }
+  }, database)
+}
+
+export async function getDirectMessages(conversationId, { limit = 50, before } = {}, database = pool) {
+  const values = [conversationId, Math.max(1, Math.min(Number(limit) || 50, 100))]
+  const beforeIsMessageId = typeof before === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(before)
+  const beforeClause = beforeIsMessageId
+    ? `AND (dm.created_at, dm.id) < (
+         SELECT cursor.created_at, cursor.id FROM direct_messages cursor
+         WHERE cursor.id = $3 AND cursor.conversation_id = $1
+       )`
+    : before ? 'AND dm.created_at < $3' : ''
+  if (before) values.push(before)
+  const result = await database.query(
+    `SELECT dm.id FROM direct_messages dm
+     WHERE dm.conversation_id = $1 ${beforeClause}
+     ORDER BY dm.created_at DESC, dm.id DESC
+     LIMIT $2`,
+    values,
+  )
+  return getDirectMessagesByIds(result.rows.map((row) => row.id), database)
+}
+
+export async function getDirectMessage(messageId, conversationId, database = pool) {
+  const result = await database.query(
+    `${directMessageSelect} WHERE dm.id = $1 AND dm.conversation_id = $2`,
+    [messageId, conversationId],
+  )
+  return mapDirectMessage(result.rows[0])
+}
+
+export async function createDirectMessage({
+  id = randomUUID(),
+  attachmentId = randomUUID(),
+  conversationId,
+  senderId,
+  clientMessageId,
+  text,
+  replyToMessageId = null,
+  attachment = null,
+}, database = pool) {
+  return withTransaction(async (client) => {
+    const participant = await client.query(
+      `SELECT 1 FROM direct_conversation_participants
+       WHERE conversation_id = $1 AND user_id = $2`,
+      [conversationId, senderId],
+    )
+    if (!participant.rows[0]) throw new Error('DIRECT_CONVERSATION_FORBIDDEN')
+    if (replyToMessageId) {
+      const original = await client.query(
+        `SELECT id FROM direct_messages WHERE id = $1 AND conversation_id = $2`,
+        [replyToMessageId, conversationId],
+      )
+      if (!original.rows[0]) throw new Error('INVALID_DIRECT_REPLY_REFERENCE')
+    }
+
+    const inserted = await client.query(
+      `INSERT INTO direct_messages
+         (id, conversation_id, sender_id, client_message_id, text, reply_to_message_id)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (sender_id, client_message_id) DO NOTHING
+       RETURNING id`,
+      [id, conversationId, senderId, clientMessageId, text, replyToMessageId],
+    )
+    const created = Boolean(inserted.rows[0])
+    let messageId = id
+    if (!created) {
+      const existing = await client.query(
+        `SELECT id, conversation_id FROM direct_messages
+         WHERE sender_id = $1 AND client_message_id = $2 FOR UPDATE`,
+        [senderId, clientMessageId],
+      )
+      if (String(existing.rows[0]?.conversation_id).toLowerCase() !== String(conversationId).toLowerCase()) {
+        throw new Error('DIRECT_MESSAGE_ID_CONFLICT')
+      }
+      messageId = existing.rows[0].id
+    } else {
+      if (attachment) {
+        await client.query(
+          `INSERT INTO direct_message_attachments
+             (id, message_id, conversation_id, content_type, byte_size, content)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [attachmentId, id, conversationId, attachment.contentType, attachment.byteSize, attachment.content],
+        )
+      }
+      await client.query(
+        `UPDATE direct_conversations SET updated_at = now() WHERE id = $1`,
+        [conversationId],
+      )
+    }
+    const recipientResult = await client.query(
+      `SELECT user_id FROM direct_conversation_participants
+       WHERE conversation_id = $1 AND user_id <> $2`,
+      [conversationId, senderId],
+    )
+    const message = await getDirectMessage(messageId, conversationId, client)
+    return { message, created, recipientId: recipientResult.rows[0]?.user_id }
+  }, database)
+}
+
+export async function deleteDirectMessage({ messageId, conversationId, senderId }, database = pool) {
+  return withTransaction(async (client) => {
+    const existing = await client.query(
+      `SELECT sender_id, deleted_at FROM direct_messages
+       WHERE id = $1 AND conversation_id = $2 FOR UPDATE`,
+      [messageId, conversationId],
+    )
+    const message = existing.rows[0]
+    if (!message) return null
+    if (String(message.sender_id).toLowerCase() !== String(senderId).toLowerCase()) {
+      throw new Error('DIRECT_MESSAGE_FORBIDDEN')
+    }
+    if (!message.deleted_at) {
+      await client.query(
+        `UPDATE direct_messages SET deleted_at = now(), text = '', delivered_at = NULL, read_at = NULL
+         WHERE id = $1 AND conversation_id = $2`,
+        [messageId, conversationId],
+      )
+      await client.query(`DELETE FROM direct_message_attachments WHERE message_id = $1`, [messageId])
+    }
+    return getDirectMessage(messageId, conversationId, client)
+  }, database)
+}
+
+export async function markDirectMessagesDelivered({ conversationId, userId }, database = pool) {
+  const result = await database.query(
+    `UPDATE direct_messages SET delivered_at = now()
+     WHERE conversation_id = $1 AND sender_id <> $2
+       AND delivered_at IS NULL AND deleted_at IS NULL
+     RETURNING id, delivered_at`,
+    [conversationId, userId],
+  )
+  return result.rows
+}
+
+export async function markDirectMessagesRead({ conversationId, userId }, database = pool) {
+  const result = await database.query(
+    `UPDATE direct_messages SET delivered_at = COALESCE(delivered_at, now()), read_at = now()
+     WHERE conversation_id = $1 AND sender_id <> $2
+       AND read_at IS NULL AND deleted_at IS NULL
+     RETURNING id, delivered_at, read_at`,
+    [conversationId, userId],
+  )
+  return result.rows
+}
+
+export async function getDirectMessageAttachment(attachmentId, userId, database = pool) {
+  const result = await database.query(
+    `SELECT a.id, a.content_type, a.content, a.byte_size
+     FROM direct_message_attachments a
+     JOIN direct_messages m ON m.id = a.message_id
+     WHERE a.id = $1 AND m.deleted_at IS NULL
+       AND EXISTS (
+         SELECT 1 FROM direct_conversation_participants p
+         WHERE p.conversation_id = a.conversation_id AND p.user_id = $2
+       )`,
+    [attachmentId, userId],
+  )
+  return result.rows[0] || null
 }
