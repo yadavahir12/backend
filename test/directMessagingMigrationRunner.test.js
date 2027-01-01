@@ -271,6 +271,26 @@ test('rolls back the transaction when the selected migration fails', async () =>
   assertClientClosed(fake)
 })
 
+test('accepts PostgreSQL normalized comparisons for the byte-size BETWEEN constraint', () => {
+  const catalogDefinition = 'CHECK (((byte_size >= 1) AND (byte_size <= 1048576)))'
+  const normalizedDefinition = catalogDefinition
+    .toLowerCase()
+    .replace(/[\s()"]/g, '')
+
+  assert.equal(normalizedDefinition, 'checkbyte_size>=1andbyte_size<=1048576')
+  assert.ok(migrationSql.includes('CHECK (byte_size BETWEEN 1 AND 1048576)'))
+  assert.ok(
+    dedicatedMigrationRunnerSource.includes(
+      "('direct_message_attachments', 'checkbyte_sizebetween1and1048576', 'checkbyte_size>=1andbyte_size<=1048576')",
+    ),
+  )
+  assert.ok(
+    dedicatedMigrationRunnerSource.includes(
+      '(a.definition = e.definition OR a.definition = e.alternate_definition)',
+    ),
+  )
+})
+
 for (const [field, label] of [
   ['indexes_complete', 'indexes'],
   ['constraints_complete', 'constraints'],

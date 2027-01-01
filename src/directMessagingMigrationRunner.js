@@ -170,7 +170,7 @@ const schemaValidationSql = `
       ('direct_message_attachments', 'primarykeyid', NULL::text),
       ('direct_message_attachments', 'uniquemessage_id', NULL::text),
       ('direct_message_attachments', $$checkcontent_typein'image/png','image/jpeg','image/webp'$$, $$checkcontent_type=anyarray['image/png'::text,'image/jpeg'::text,'image/webp'::text]$$),
-      ('direct_message_attachments', 'checkbyte_sizebetween1and1048576', NULL::text),
+      ('direct_message_attachments', 'checkbyte_sizebetween1and1048576', 'checkbyte_size>=1andbyte_size<=1048576'),
       ('direct_message_attachments', 'checkoctet_lengthcontent=byte_size', NULL::text),
       ('direct_message_attachments', 'foreignkeymessage_id,conversation_idreferencesdirect_messagesid,conversation_idondeletecascade', NULL::text)
   ),
