@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises'
 import pg from 'pg'
 import { config } from './config.js'
+import { acquireMigrationAdvisoryLock } from './migrationAdvisoryLock.js'
 
 const connectionString = process.env.DATABASE_URL_UNPOOLED || config.DATABASE_URL
 if (!connectionString) throw new Error('Set DATABASE_URL before running migrations')
@@ -14,6 +15,7 @@ const pool = new pg.Pool({ connectionString })
 const client = await pool.connect()
 try {
   await client.query('BEGIN')
+  await acquireMigrationAdvisoryLock(client)
   await client.query(await fs.readFile(new URL('../schema.sql', import.meta.url), 'utf8'))
   await client.query(
     `CREATE TABLE IF NOT EXISTS schema_migrations (

@@ -42,6 +42,7 @@ Do not use these credentials outside local development.
 - `/api/wallet/*`
 - `/api/coin-packages`
 - `/api/groups/*`
+- `/api/direct-conversations/*`
 - `/api/game/*`
 - `/api/leaderboard`
 - `/api/notifications/*`
@@ -73,6 +74,83 @@ Set `FIREBASE_SERVICE_ACCOUNT_JSON` in the backend deployment to the Firebase se
 FCM requests are sent in sequential batches of at most 500 Android tokens. Only tokens reported as unregistered or invalid by FCM are removed; other delivery failures are reported but retained for retry. Token values and service-account credentials are never included in API responses or application logs.
 
 Group messages accept an optional `replyToMessageId` that must reference a message in the same group. `DELETE /api/groups/:id/messages/:messageId` deletes a message for everyone; only its sender can perform this operation. Deleted messages remain in history as “This message was deleted,” and their reply previews update accordingly. Group members receive `message.created` and `message.deleted` Socket.IO events.
+
+## Private messaging
+
+Private conversations are one-to-one only. PostgreSQL stores the canonical, sorted user pair with a unique constraint, and the participant table is constrained to that pair and exactly two rows. All conversation, message, receipt, reply, and attachment reads check authenticated membership. Private messages are stored separately from group messages.
+
+All REST endpoints below require the existing Bearer-token or session-cookie authentication and use the standard `{ "success": true, "data": ... }` envelope. Message responses preserve the frontend's current fields: `senderUsername`, `recipientUsername`, `senderName`, `text`, `imageDataUrl`, `attachmentType`, `replyTo`, `createdAt`, `deliveredAt`, `readAt`, `deletedAt`, `deliveryStatus`, and `clientMessageId`.
+
+| Method and path | Behavior |
+| --- | --- |
+| `GET /api/direct-conversations` | List the caller's conversations with `otherUser`, `lastMessage`, and `unreadCount`. |
+| `POST /api/direct-conversations` | Create or reuse a conversation. Body: `{ "recipientUsername": "player" }` (a leading `@` is accepted). Returns `201` on create and `200` on reuse. |
+| `GET /api/direct-conversations/:conversationId` | Fetch one conversation, only for a participant. |
+| `GET /api/direct-conversations/:conversationId/messages?limit=50&before=<messageId>` | Fetch up to 100 messages in chronological order. `before` is an older message ID (an ISO timestamp is also accepted). Fetching marks incoming messages delivered. |
+| `POST /api/direct-conversations/:conversationId/messages` | Send text, an image, or both; accepts optional `clientMessageId` and `replyTo: { "id": "..." }`. Repeating a sender/client ID is idempotent. |
+| `POST /api/direct-conversations/:conversationId/read` | Mark incoming messages read and return the latest 100 messages with updated receipts. |
+| `DELETE /api/direct-conversations/:conversationId/messages/:messageId` | Soft-delete the caller's own message for both participants. |
+| `GET /api/direct-message-attachments/:attachmentId` | Return image bytes only to a conversation participant; response is `private, no-store`. |
+
+Example send request, compatible with the implemented `PersonalChat` payload:
+
+```json
+{
+  "clientMessageId": "c0d1a11a-7aa0-4b79-9c2f-8b5b28a14c01",
+  "text": "Hello 👋",
+  "imageDataUrl": null,
+  "replyTo": null
+}
+```
+
+Example message response:
+
+```json
+{
+  "id": "message-uuid",
+  "conversationId": "conversation-uuid",
+  "clientMessageId": "c0d1a11a-7aa0-4b79-9c2f-8b5b28a14c01",
+  "senderId": "sender-uuid",
+  "senderUsername": "player",
+  "senderName": "Player",
+  "recipientUsername": "friend",
+  "text": "Hello 👋",
+  "imageDataUrl": null,
+  "attachmentType": null,
+  "createdAt": "2027-01-01T10:00:00.000Z",
+  "deliveredAt": null,
+  "readAt": null,
+  "deliveryStatus": "sent",
+  "deletedAt": null,
+  "replyTo": null
+}
+```
+
+Image messages accept PNG, JPEG, or WEBP `imageDataUrl` content up to 1 MiB. The server verifies the encoded bytes and image signature, persists attachment metadata and bytes, and includes the data URL in message responses to keep the current frontend display compatible. The separate attachment endpoint is available for authenticated binary retrieval; deleted-message attachments are removed.
+
+Socket.IO authenticates the existing `handshake.auth.token`. Clients must emit `direct.join` with a conversation UUID after opening a conversation and after every reconnect; the server verifies membership before joining `direct:<conversationId>`. `direct.leave` leaves that room. Sending remains REST-backed; committed REST changes are emitted only to private rooms:
+
+- `message.created`: the frontend-compatible message object.
+- `message.delivered`: `{ "conversationId", "messageId", "userId", "deliveredAt" }`.
+- `message.read`: `{ "conversationId", "messageId", "userId", "deliveredAt", "readAt" }`.
+- `message.deleted`: the updated message object with `deletedAt` set.
+- `conversation.updated`: `{ "conversationId" }`, emitted to each participant's authenticated `direct:user:<userId>` room.
+
+Private events are never sent to `group:<groupId>` rooms. Demo-memory mode supports local route/socket tests but is not durable and must not be used in production.
+
+**Frontend integration is still required.** No frontend files were changed in this task, and the current `directMessageService.js` still throws whenever `apiEnabled` is true and uses local storage otherwise. Update that service to call the endpoints above (deriving the sender from the authenticated backend rather than trusting payload usernames), keep mapping the returned data to the existing message shape, and invoke the read endpoint. Update the hooks or their owning page to join/leave the Socket.IO conversation room, handle the five server events, and rejoin after reconnect; currently they only listen for browser storage/custom events. The UI also has no older-history control; it must pass the oldest displayed message ID as `before` to paginate older messages. The existing inline data URL can continue displaying images without frontend changes to image rendering.
+
+The migration is `migrations/20270101_add_direct_messaging.sql`. It is **not** applied by server startup. For a dedicated, single-migration run, first verify the target database identity, take and verify a restorable backup, and test the same command on staging. Set `DATABASE_URL_UNPOOLED` in the operator shell to the confirmed direct PostgreSQL connection (never a pooler), then run:
+
+```powershell
+npm run migrate:direct-messaging
+```
+
+This command accepts no migration filename or filesystem path. It reads only the named repository migration and does not execute `schema.sql` or other migrations. Set both `DATABASE_URL_UNPOOLED` and `DATABASE_URL_UNPOOLED_HOST`; the latter must be the exact, provider-confirmed hostname for the direct endpoint. In addition to comparing the host pin, the runner accepts only canonical direct endpoint hostname formats for Neon, Supabase, or Render, and port `5432`; aliases, pooler names/ports, and unrecognized providers fail closed. Confirm the endpoint independently in the database provider's console before use. Supporting another provider requires reviewing and adding its canonical direct endpoint format first.
+
+In one transaction, the runner takes a PostgreSQL transaction-scoped advisory lock shared with `npm run migrate`, checks `schema_migrations`, verifies `users.id` is a non-null unique UUID, refuses to proceed if unrecorded direct-messaging objects already exist, executes the selected migration, validates the resulting tables, columns, defaults, indexes, constraints, functions, and triggers, then records the migration name. An already-recorded migration is not executed again; an incomplete schema is reported as an error. On failure it rolls back, which releases the lock. Other migration tooling that does not use this advisory lock is not serialized by these commands.
+
+The existing `npm run migrate` command still applies schema setup and every pending migration; its migration scope is unchanged, and it now shares the advisory lock. The dedicated command does not create a backup or prove that a connection is production; verify both independently before use. The new REST and socket integration tests exercise authenticated users in demo-memory mode; production PostgreSQL behavior still needs staging validation before rollout.
 
 Public profile responses expose display name, username, avatar, bio, level, and follower/following counts; they do not include email or wallet data.
 

@@ -12,6 +12,7 @@ import { matchesOwnerEmail } from './ownerAccess.js'
 import { countOnlineGroupMembers } from './groupPresenceRules.js'
 import { allocateVoiceSeat, buildVoiceSnapshot, isVoiceSessionActive, pruneSpeakingUsers, removeSpeakingUser } from './voiceRoomRules.js'
 import { isValidProfileAvatarDataUrl, MAX_PROFILE_AVATAR_BYTES } from './profileAvatar.js'
+import { MAX_DIRECT_MESSAGE_IMAGE_BYTES, parseDirectMessageImageDataUrl } from './directMessageAttachments.js'
 import {
   deleteAndroidDeviceTokens,
   getAllAndroidDeviceTokens,
@@ -29,6 +30,17 @@ import {
   createGroup as createPersistentGroup,
   createMessage as createPersistentMessage,
   deleteMessage as deletePersistentMessage,
+  createDirectMessage as createPersistentDirectMessage,
+  deleteDirectMessage as deletePersistentDirectMessage,
+  getDirectConversation as getPersistentDirectConversation,
+  getDirectConversations as getPersistentDirectConversations,
+  getDirectMessage as getPersistentDirectMessage,
+  getDirectMessageAttachment,
+  getDirectMessages as getPersistentDirectMessages,
+  getOrCreateDirectConversation as getOrCreatePersistentDirectConversation,
+  isDirectConversationParticipant,
+  markDirectMessagesDelivered,
+  markDirectMessagesRead,
   followUser as followPersistentUser,
   getAdminCoinsDashboard as getPersistentAdminCoinsDashboard,
   getAdminCoinTransactions as getPersistentAdminCoinTransactions,
@@ -100,9 +112,66 @@ pool?.on('error', (error) => {
 
 const now = () => new Date().toISOString()
 const isUuid = (value) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+const normalizeDirectUsername = (value) => String(value || '').trim().replace(/^@/, '').toLowerCase()
 const hasOwnerFrame = (user) => matchesOwnerEmail(user?.email, config.OWNER_EMAIL)
 const publicUser = (user) => ({ id: user.id, username: user.username, email: user.email, role: user.role, status: user.status, displayName: user.displayName, hasOwnerFrame: hasOwnerFrame(user) })
 const demoPlayer = { name: 'Alex Morgan', username: '@alexm', coins: 1250, level: 18, currentXp: 720, wins: 142, gamesPlayed: 180 }
+function getDemoDirectConversation(conversationId, userId) {
+  const record = state.directConversations.find((item) => item.id === conversationId
+    && (item.userAId === userId || item.userBId === userId))
+  if (!record) return null
+  const otherId = record.userAId === userId ? record.userBId : record.userAId
+  const other = state.users.find((item) => item.id === otherId)
+  if (!other) return null
+  const otherProfile = state.profiles.find((item) => item.userId === otherId)
+  const current = state.users.find((item) => item.id === userId)
+  const currentProfile = state.profiles.find((item) => item.userId === userId)
+  const otherUser = {
+    id: other.id,
+    username: normalizeDirectUsername(other.username),
+    displayName: otherProfile?.displayName || other.displayName || other.username,
+    avatarUrl: otherProfile?.avatarUrl || null,
+  }
+  const currentUserSummary = {
+    id: userId,
+    username: normalizeDirectUsername(current?.username),
+    displayName: currentProfile?.displayName || current?.displayName || current?.username,
+    avatarUrl: currentProfile?.avatarUrl || null,
+  }
+  const messages = state.directMessages
+    .filter((message) => message.conversationId === conversationId)
+    .sort((left, right) => new Date(left.createdAt) - new Date(right.createdAt))
+  return {
+    id: record.id,
+    participants: [currentUserSummary, otherUser],
+    otherUser,
+    unreadCount: messages.filter((message) => (
+      normalizeDirectUsername(message.recipientUsername) === currentUserSummary.username
+      && !message.readAt && !message.deletedAt
+    )).length,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    lastMessage: messages[messages.length - 1] || null,
+  }
+}
+function getDemoDirectMessages(conversationId, { limit = 50, before } = {}) {
+  const conversationMessages = state.directMessages.filter((message) => message.conversationId === conversationId)
+  const cursor = before && isUuid(before)
+    ? conversationMessages.find((message) => message.id === before)
+    : null
+  if (before && isUuid(before) && !cursor) return []
+  const beforeTime = before && !cursor && !isUuid(before) ? new Date(before).getTime() : Infinity
+  return conversationMessages
+    .filter((message) => {
+      if (cursor) {
+        return new Date(message.createdAt) < new Date(cursor.createdAt)
+          || (new Date(message.createdAt).getTime() === new Date(cursor.createdAt).getTime() && message.id < cursor.id)
+      }
+      return new Date(message.createdAt).getTime() < beforeTime
+    })
+    .sort((left, right) => new Date(left.createdAt) - new Date(right.createdAt) || left.id.localeCompare(right.id))
+    .slice(-Math.max(1, Math.min(Number(limit) || 50, 100)))
+}
 function issueToken(user) {
   return jwt.sign({ sub: user.id, role: user.role }, config.JWT_SECRET, { expiresIn: '7d' })
 }
@@ -881,6 +950,368 @@ app.post('/api/admin/coins/debit', { preHandler: requireOwnerAdmin }, async (req
 app.post('/api/admin/wallet-adjustments', { preHandler: requireOwnerAdmin }, async (request, reply) => {
   return applyAdminCoinAdjustment(request, reply, Number(request.body?.amount), { legacy: true })
 })
+app.get('/api/direct-conversations', { preHandler: requireAuth }, async (request) => {
+  const conversations = demoMode
+    ? state.directConversations
+      .filter((item) => item.userAId === request.user.id || item.userBId === request.user.id)
+      .map((item) => getDemoDirectConversation(item.id, request.user.id))
+      .filter(Boolean)
+      .sort((left, right) => new Date(right.lastMessage?.createdAt || right.createdAt) - new Date(left.lastMessage?.createdAt || left.createdAt))
+    : await getPersistentDirectConversations(request.user.id)
+  return { success: true, data: conversations }
+})
+app.post('/api/direct-conversations', { preHandler: requireAuth }, async (request, reply) => {
+  const recipientUsername = normalizeDirectUsername(
+    request.body?.recipientUsername || request.body?.recipient?.username,
+  )
+  if (!recipientUsername || recipientUsername.length > 64) {
+    return reply.code(400).send({ success: false, error: { code: 'INVALID_RECIPIENT', message: 'A valid recipient username is required' } })
+  }
+  if (recipientUsername === normalizeDirectUsername(request.user.username)) {
+    return reply.code(400).send({ success: false, error: { code: 'DIRECT_SELF_MESSAGING', message: 'You cannot start a personal conversation with yourself' } })
+  }
+
+  let result
+  if (demoMode) {
+    const recipient = state.users.find((item) => (
+      normalizeDirectUsername(item.username) === recipientUsername && item.status === 'active'
+    ))
+    if (!recipient) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'User not found' } })
+    const [userAId, userBId] = [request.user.id, recipient.id].sort()
+    let conversation = state.directConversations.find((item) => item.userAId === userAId && item.userBId === userBId)
+    const created = !conversation
+    if (!conversation) {
+      conversation = { id: randomUUID(), userAId, userBId, createdAt: now(), updatedAt: now() }
+      state.directConversations.push(conversation)
+    }
+    result = { conversation: getDemoDirectConversation(conversation.id, request.user.id), created }
+  } else {
+    try {
+      result = await getOrCreatePersistentDirectConversation({ userId: request.user.id, recipientUsername })
+    } catch (error) {
+      if (error.message === 'DIRECT_SELF_MESSAGING') {
+        return reply.code(400).send({ success: false, error: { code: 'DIRECT_SELF_MESSAGING', message: 'You cannot start a personal conversation with yourself' } })
+      }
+      throw error
+    }
+    if (!result) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'User not found' } })
+  }
+  if (result.created) {
+    for (const participant of result.conversation.participants) {
+      io.to(`direct:user:${participant.id}`).emit('conversation.updated', { conversationId: result.conversation.id })
+    }
+  }
+  return reply.code(result.created ? 201 : 200).send({ success: true, data: result.conversation })
+})
+app.get('/api/direct-conversations/:conversationId', { preHandler: requireAuth }, async (request, reply) => {
+  const { conversationId } = request.params
+  if (!isUuid(conversationId)) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Personal conversation not found' } })
+  const conversation = demoMode
+    ? getDemoDirectConversation(conversationId, request.user.id)
+    : await getPersistentDirectConversation(conversationId, request.user.id)
+  if (!conversation) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Personal conversation not found' } })
+  return { success: true, data: conversation }
+})
+app.get('/api/direct-conversations/:conversationId/messages', { preHandler: requireAuth }, async (request, reply) => {
+  const { conversationId } = request.params
+  if (!isUuid(conversationId)) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Personal conversation not found' } })
+  const conversation = demoMode
+    ? getDemoDirectConversation(conversationId, request.user.id)
+    : await getPersistentDirectConversation(conversationId, request.user.id)
+  if (!conversation) return reply.code(403).send({ success: false, error: { code: 'FORBIDDEN', message: 'Personal conversation access denied' } })
+  const limit = Number.parseInt(request.query.limit, 10) || 50
+  const before = typeof request.query.before === 'string'
+    && (isUuid(request.query.before) || !Number.isNaN(Date.parse(request.query.before)))
+    ? request.query.before
+    : undefined
+  let messages
+  if (demoMode) {
+    const deliveredAt = now()
+    for (const message of state.directMessages) {
+      if (message.conversationId === conversationId
+        && normalizeDirectUsername(message.recipientUsername) === normalizeDirectUsername(request.user.username)
+        && !message.deliveredAt && !message.deletedAt) {
+        message.deliveredAt = deliveredAt
+        message.deliveryStatus = 'delivered'
+        io.to(`direct:${conversationId}`).emit('message.delivered', {
+          conversationId, messageId: message.id, userId: request.user.id, deliveredAt,
+        })
+      }
+    }
+    messages = getDemoDirectMessages(conversationId, { limit, before })
+  } else {
+    const delivered = await markDirectMessagesDelivered({ conversationId, userId: request.user.id })
+    for (const receipt of delivered) {
+      io.to(`direct:${conversationId}`).emit('message.delivered', {
+        conversationId,
+        messageId: receipt.id,
+        userId: request.user.id,
+        deliveredAt: receipt.delivered_at,
+      })
+    }
+    messages = await getPersistentDirectMessages(conversationId, { limit, before })
+  }
+  return { success: true, data: messages }
+})
+app.post('/api/direct-conversations/:conversationId/messages', {
+  preHandler: requireAuth,
+  bodyLimit: 1_500_000,
+}, async (request, reply) => {
+  const { conversationId } = request.params
+  if (!isUuid(conversationId)) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Personal conversation not found' } })
+  const conversation = demoMode
+    ? getDemoDirectConversation(conversationId, request.user.id)
+    : await getPersistentDirectConversation(conversationId, request.user.id)
+  if (!conversation) return reply.code(403).send({ success: false, error: { code: 'FORBIDDEN', message: 'Personal conversation access denied' } })
+
+  const text = typeof request.body?.text === 'string' ? request.body.text.trim() : ''
+  const imageDataUrl = request.body?.imageDataUrl ?? null
+  const attachment = imageDataUrl === null ? null : parseDirectMessageImageDataUrl(imageDataUrl)
+  if (imageDataUrl !== null && !attachment) {
+    return reply.code(400).send({
+      success: false,
+      error: {
+        code: 'INVALID_ATTACHMENT',
+        message: `Choose a valid PNG, JPEG, or WEBP image no larger than ${MAX_DIRECT_MESSAGE_IMAGE_BYTES / 1024} KB.`,
+      },
+    })
+  }
+  if ((!text && !attachment) || text.length > 2000) {
+    return reply.code(400).send({ success: false, error: { code: 'INVALID_MESSAGE', message: 'Message must contain text or an image and text cannot exceed 2000 characters' } })
+  }
+  const clientMessageId = request.body?.clientMessageId || randomUUID()
+  if (!isUuid(clientMessageId)) return reply.code(400).send({ success: false, error: { code: 'INVALID_MESSAGE_ID', message: 'Client message ID must be a UUID' } })
+  const replyToMessageId = request.body?.replyTo?.id || request.body?.replyToMessageId || null
+  if (replyToMessageId && !isUuid(replyToMessageId)) {
+    return reply.code(400).send({ success: false, error: { code: 'INVALID_REPLY_REFERENCE', message: 'Reply target is invalid' } })
+  }
+
+  let message
+  let recipientId
+  let created
+  if (demoMode) {
+    if (replyToMessageId && !state.directMessages.some((item) => (
+      item.id === replyToMessageId && item.conversationId === conversationId
+    ))) {
+      return reply.code(400).send({ success: false, error: { code: 'INVALID_REPLY_REFERENCE', message: 'Reply target must be in this conversation' } })
+    }
+    const existing = state.directMessages.find((item) => (
+      item.clientMessageId === clientMessageId && item.senderId === request.user.id
+    ))
+    if (existing && existing.conversationId !== conversationId) {
+      return reply.code(409).send({ success: false, error: { code: 'MESSAGE_ID_CONFLICT', message: 'Client message ID is already in use' } })
+    }
+    if (existing) {
+      message = existing
+      created = false
+    } else {
+      const currentUsername = normalizeDirectUsername(request.user.username)
+      recipientId = conversation.participants.find((participant) => participant.id !== request.user.id)?.id
+      const recipient = state.users.find((item) => item.id === recipientId)
+      const replyMessage = replyToMessageId
+        ? state.directMessages.find((item) => item.id === replyToMessageId && item.conversationId === conversationId)
+        : null
+      const replyDeletedAt = replyMessage?.deletedAt || null
+      message = {
+        id: randomUUID(),
+        clientMessageId,
+        attachmentId: attachment ? randomUUID() : null,
+        conversationId,
+        senderId: request.user.id,
+        senderUsername: currentUsername,
+        senderName: request.user.displayName || currentUsername,
+        recipientUsername: normalizeDirectUsername(recipient?.username),
+        text,
+        imageDataUrl: attachment ? imageDataUrl : null,
+        attachmentType: attachment ? 'image' : null,
+        createdAt: now(),
+        deliveredAt: null,
+        readAt: null,
+        deliveryStatus: 'sent',
+        deletedAt: null,
+        replyTo: replyMessage ? {
+          id: replyMessage.id,
+          senderName: replyMessage.senderName,
+          text: replyDeletedAt ? 'This message was deleted' : replyMessage.text,
+          imageDataUrl: replyDeletedAt ? null : replyMessage.imageDataUrl,
+          deletedAt: replyDeletedAt,
+        } : null,
+      }
+      state.directMessages.push(message)
+      const conversationRecord = state.directConversations.find((item) => item.id === conversationId)
+      conversationRecord.updatedAt = message.createdAt
+      created = true
+    }
+  } else {
+    if (replyToMessageId && !(await getPersistentDirectMessage(replyToMessageId, conversationId))) {
+      return reply.code(400).send({ success: false, error: { code: 'INVALID_REPLY_REFERENCE', message: 'Reply target must be in this conversation' } })
+    }
+    try {
+      const result = await createPersistentDirectMessage({
+        conversationId,
+        senderId: request.user.id,
+        clientMessageId,
+        text,
+        replyToMessageId,
+        attachment,
+      })
+      message = result.message
+      recipientId = result.recipientId
+      created = result.created
+    } catch (error) {
+      if (error.message === 'DIRECT_CONVERSATION_FORBIDDEN') {
+        return reply.code(403).send({ success: false, error: { code: 'FORBIDDEN', message: 'Personal conversation access denied' } })
+      }
+      if (error.message === 'INVALID_DIRECT_REPLY_REFERENCE') {
+        return reply.code(400).send({ success: false, error: { code: 'INVALID_REPLY_REFERENCE', message: 'Reply target must be in this conversation' } })
+      }
+      if (error.message === 'DIRECT_MESSAGE_ID_CONFLICT') {
+        return reply.code(409).send({ success: false, error: { code: 'MESSAGE_ID_CONFLICT', message: 'Client message ID is already in use' } })
+      }
+      throw error
+    }
+  }
+
+  if (created) {
+    const recipientConnected = (await io.in(`direct:user:${recipientId}`).fetchSockets())
+      .some((socket) => socket.rooms.has(`direct:${conversationId}`))
+    let deliveredAt = null
+    if (recipientConnected) {
+      if (demoMode) {
+        deliveredAt = now()
+        message.deliveredAt = deliveredAt
+        message.deliveryStatus = 'delivered'
+      } else {
+        const receipts = await markDirectMessagesDelivered({ conversationId, userId: recipientId })
+        const receipt = receipts.find((item) => item.id === message.id)
+        deliveredAt = receipt?.delivered_at || null
+        if (deliveredAt) message = await getPersistentDirectMessage(message.id, conversationId)
+      }
+    }
+    io.to(`direct:${conversationId}`).emit('message.created', message)
+    if (deliveredAt) {
+      io.to(`direct:${conversationId}`).emit('message.delivered', {
+        conversationId, messageId: message.id, userId: recipientId, deliveredAt,
+      })
+    }
+    for (const participant of conversation.participants) {
+      io.to(`direct:user:${participant.id}`).emit('conversation.updated', { conversationId })
+    }
+  }
+  return reply.code(created ? 201 : 200).send({ success: true, data: message })
+})
+app.delete('/api/direct-conversations/:conversationId/messages/:messageId', { preHandler: requireAuth }, async (request, reply) => {
+  const { conversationId, messageId } = request.params
+  if (!isUuid(conversationId) || !isUuid(messageId)) {
+    return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Personal message not found' } })
+  }
+  const conversation = demoMode
+    ? getDemoDirectConversation(conversationId, request.user.id)
+    : await getPersistentDirectConversation(conversationId, request.user.id)
+  if (!conversation) return reply.code(403).send({ success: false, error: { code: 'FORBIDDEN', message: 'Personal conversation access denied' } })
+
+  let message
+  if (demoMode) {
+    message = state.directMessages.find((item) => item.id === messageId && item.conversationId === conversationId)
+    if (!message) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Personal message not found' } })
+    if (message.senderId !== request.user.id) {
+      return reply.code(403).send({ success: false, error: { code: 'FORBIDDEN', message: 'You can only delete your own personal messages' } })
+    }
+    if (!message.deletedAt) {
+      message.text = ''
+      message.imageDataUrl = null
+      message.deletedAt = now()
+      for (const reply of state.directMessages) {
+        if (reply.replyTo?.id === message.id) {
+          reply.replyTo.text = 'This message was deleted'
+          reply.replyTo.imageDataUrl = null
+          reply.replyTo.deletedAt = message.deletedAt
+        }
+      }
+    }
+  } else {
+    try {
+      message = await deletePersistentDirectMessage({ messageId, conversationId, senderId: request.user.id })
+    } catch (error) {
+      if (error.message === 'DIRECT_MESSAGE_FORBIDDEN') {
+        return reply.code(403).send({ success: false, error: { code: 'FORBIDDEN', message: 'You can only delete your own personal messages' } })
+      }
+      throw error
+    }
+    if (!message) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Personal message not found' } })
+  }
+  io.to(`direct:${conversationId}`).emit('message.deleted', message)
+  for (const participant of conversation.participants) {
+    io.to(`direct:user:${participant.id}`).emit('conversation.updated', { conversationId })
+  }
+  return { success: true, data: message }
+})
+app.post('/api/direct-conversations/:conversationId/read', { preHandler: requireAuth }, async (request, reply) => {
+  const { conversationId } = request.params
+  if (!isUuid(conversationId)) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Personal conversation not found' } })
+  const conversation = demoMode
+    ? getDemoDirectConversation(conversationId, request.user.id)
+    : await getPersistentDirectConversation(conversationId, request.user.id)
+  if (!conversation) return reply.code(403).send({ success: false, error: { code: 'FORBIDDEN', message: 'Personal conversation access denied' } })
+
+  if (demoMode) {
+    const readAt = now()
+    for (const message of state.directMessages) {
+      if (message.conversationId === conversationId
+        && normalizeDirectUsername(message.recipientUsername) === normalizeDirectUsername(request.user.username)
+        && !message.readAt && !message.deletedAt) {
+        message.deliveredAt ||= readAt
+        message.readAt = readAt
+        message.deliveryStatus = 'read'
+        io.to(`direct:${conversationId}`).emit('message.read', {
+          conversationId,
+          messageId: message.id,
+          userId: request.user.id,
+          deliveredAt: message.deliveredAt,
+          readAt,
+        })
+      }
+    }
+  } else {
+    const receipts = await markDirectMessagesRead({ conversationId, userId: request.user.id })
+    for (const receipt of receipts) {
+      io.to(`direct:${conversationId}`).emit('message.read', {
+        conversationId,
+        messageId: receipt.id,
+        userId: request.user.id,
+        deliveredAt: receipt.delivered_at,
+        readAt: receipt.read_at,
+      })
+    }
+  }
+  const messages = demoMode
+    ? getDemoDirectMessages(conversationId, { limit: 100 })
+    : await getPersistentDirectMessages(conversationId, { limit: 100 })
+  for (const participant of conversation.participants) {
+    io.to(`direct:user:${participant.id}`).emit('conversation.updated', { conversationId })
+  }
+  return { success: true, data: messages }
+})
+app.get('/api/direct-message-attachments/:attachmentId', { preHandler: requireAuth }, async (request, reply) => {
+  const { attachmentId } = request.params
+  if (!isUuid(attachmentId)) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Image not found' } })
+  let attachment
+  if (demoMode) {
+    const message = state.directMessages.find((item) => item.attachmentId === attachmentId && !item.deletedAt)
+    const conversation = message && getDemoDirectConversation(message.conversationId, request.user.id)
+    if (message && conversation) {
+      const parsed = parseDirectMessageImageDataUrl(message.imageDataUrl)
+      if (parsed) attachment = { content_type: parsed.contentType, content: parsed.content }
+    }
+  } else {
+    attachment = await getDirectMessageAttachment(attachmentId, request.user.id)
+  }
+  if (!attachment) return reply.code(404).send({ success: false, error: { code: 'NOT_FOUND', message: 'Image not found' } })
+  reply.header('Content-Type', attachment.content_type)
+  reply.header('Cache-Control', 'private, no-store')
+  reply.header('X-Content-Type-Options', 'nosniff')
+  return reply.send(attachment.content)
+})
 app.get('/api/groups', { preHandler: requireAuth }, async (request) => ({
   success: true,
   data: demoMode ? getDemoGroups(request.user.id) : await getPersistentGroups(pool, request.user.id),
@@ -1365,6 +1796,8 @@ io.use(async (socket, next) => {
 io.on('connection', (socket) => {
   socket.data.userId = socket.user.sub
   socket.data.groupIds = []
+  socket.data.directIds = []
+  void socket.join(`direct:user:${socket.user.sub}`)
   void (async () => {
     try {
       const groupIds = await getUserGroupIds(socket.user.sub)
@@ -1383,6 +1816,52 @@ io.on('connection', (socket) => {
     }
     await socket.join('admin:game')
     respond({ success: true })
+  })
+  socket.on('direct.join', async (conversationId, acknowledge) => {
+    const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
+    try {
+      const authorized = typeof conversationId === 'string' && isUuid(conversationId) && (demoMode
+        ? Boolean(getDemoDirectConversation(conversationId, socket.user.sub))
+        : await isDirectConversationParticipant(conversationId, socket.user.sub))
+      if (!authorized) {
+        respond({ success: false, error: { code: 'FORBIDDEN', message: 'Personal conversation access denied' } })
+        return
+      }
+      await socket.join(`direct:${conversationId}`)
+      socket.data.directIds = [...new Set([...(socket.data.directIds || []), conversationId])]
+      let delivered = []
+      if (demoMode) {
+        const deliveredAt = now()
+        for (const message of state.directMessages) {
+          if (message.conversationId === conversationId
+            && normalizeDirectUsername(message.recipientUsername) === normalizeDirectUsername(socket.user.username)
+            && !message.deliveredAt && !message.deletedAt) {
+            message.deliveredAt = deliveredAt
+            message.deliveryStatus = 'delivered'
+            delivered.push({ id: message.id, deliveredAt })
+          }
+        }
+      } else {
+        delivered = await markDirectMessagesDelivered({ conversationId, userId: socket.user.sub })
+      }
+      for (const receipt of delivered) {
+        io.to(`direct:${conversationId}`).emit('message.delivered', {
+          conversationId,
+          messageId: receipt.id,
+          userId: socket.user.sub,
+          deliveredAt: receipt.delivered_at || receipt.deliveredAt,
+        })
+      }
+      respond({ success: true, data: { conversationId } })
+    } catch (error) {
+      app.log.error({ err: error, conversationId, userId: socket.user.sub }, 'Unable to authorize Socket.IO direct conversation join')
+      respond({ success: false, error: { code: 'INTERNAL', message: 'Unable to join personal conversation' } })
+    }
+  })
+  socket.on('direct.leave', (conversationId) => {
+    if (typeof conversationId !== 'string' || !socket.rooms.has(`direct:${conversationId}`)) return
+    void socket.leave(`direct:${conversationId}`)
+    socket.data.directIds = (socket.data.directIds || []).filter((id) => id !== conversationId)
   })
   socket.on('group.join', async (groupId, acknowledge) => {
     const respond = typeof acknowledge === 'function' ? acknowledge : () => {}
