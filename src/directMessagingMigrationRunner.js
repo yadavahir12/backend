@@ -390,13 +390,16 @@ function getExpectedFunctionSources(migrationSql) {
   })
 }
 
-async function validateDirectMessagingSchema(client, expectedFunctionSources) {
+async function getFailedSchemaChecks(client, expectedFunctionSources) {
   const result = await client.query(schemaValidationSql, [
     directMessagingTables,
     JSON.stringify(expectedFunctionSources),
   ])
   const validation = result.rows[0]
-  return Boolean(validation) && Object.values(validation).every((value) => value === true)
+  if (!validation) return ['validation_result_missing']
+  return Object.entries(validation)
+    .filter(([, value]) => value !== true)
+    .map(([checkName]) => checkName)
 }
 
 export async function applyDirectMessagingMigration({
@@ -438,8 +441,11 @@ export async function applyDirectMessagingMigration({
       [migrationName],
     )
     if (appliedResult.rows[0]?.applied) {
-      if (!(await validateDirectMessagingSchema(client, expectedFunctionSources))) {
-        throw new Error('Migration is recorded as applied, but its schema is incomplete or incompatible')
+      const failedChecks = await getFailedSchemaChecks(client, expectedFunctionSources)
+      if (failedChecks.length > 0) {
+        throw new Error(
+          `Migration is recorded as applied, but its schema is incomplete or incompatible. Failed validation checks: ${failedChecks.join(', ')}`,
+        )
       }
       await client.query('COMMIT')
       transactionStarted = false
@@ -457,8 +463,11 @@ export async function applyDirectMessagingMigration({
     }
 
     await client.query(migrationSql)
-    if (!(await validateDirectMessagingSchema(client, expectedFunctionSources))) {
-      throw new Error('Direct messaging migration did not produce the expected schema')
+    const failedChecks = await getFailedSchemaChecks(client, expectedFunctionSources)
+    if (failedChecks.length > 0) {
+      throw new Error(
+        `Direct messaging migration did not produce the expected schema. Failed validation checks: ${failedChecks.join(', ')}`,
+      )
     }
 
     await client.query('INSERT INTO schema_migrations (name) VALUES ($1)', [migrationName])

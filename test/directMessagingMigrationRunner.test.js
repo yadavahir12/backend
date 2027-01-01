@@ -245,7 +245,7 @@ test('does not re-execute a recorded migration when its schema is incomplete', a
       expectedDirectHost,
       clientFactory: () => fake.client,
     }),
-    /recorded as applied, but its schema is incomplete or incompatible/,
+    /recorded as applied, but its schema is incomplete or incompatible\. Failed validation checks: tables_complete/,
   )
   const queries = fake.calls.filter((call) => call.type === 'query')
   assert.equal(queries.at(-1).sql, 'ROLLBACK')
@@ -308,7 +308,7 @@ for (const [field, label] of [
         expectedDirectHost,
         clientFactory: () => fake.client,
       }),
-      /did not produce the expected schema/,
+      new RegExp(`did not produce the expected schema\\. Failed validation checks: ${field}`),
     )
     const queries = fake.calls.filter((call) => call.type === 'query')
     assert.equal(queries.at(-1).sql, 'ROLLBACK')
