@@ -282,7 +282,7 @@ const schemaValidationSql = `
     (SELECT count(*) = 2
      FROM expected_function_sources e
      JOIN pg_proc p ON p.proname = e.function_name
-                   AND btrim(p.prosrc) = e.source
+                   AND regexp_replace(p.prosrc, '^[[:space:]]+|[[:space:]]+$', '', 'g') = e.source
      JOIN pg_namespace n ON n.oid = p.pronamespace
      JOIN pg_language l ON l.oid = p.prolang
      WHERE n.nspname = current_schema()

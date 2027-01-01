@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
+import { PGlite } from '@electric-sql/pglite'
 import {
   applyDirectMessagingMigration,
   DIRECT_MESSAGING_MIGRATION,
@@ -20,6 +21,39 @@ const dedicatedMigrationRunnerSource = await readFile(
   new URL('../src/directMessagingMigrationRunner.js', import.meta.url),
   'utf8',
 )
+
+const expectedFunctionNames = [
+  'enforce_direct_conversation_participant_pair',
+  'enforce_exactly_two_direct_conversation_participants',
+]
+
+const functionCatalogValidationSql = `
+  SELECT count(*) = 1 AS complete
+  FROM (SELECT $1::text AS function_name, $2::text AS source) expected
+  JOIN pg_proc p ON p.proname = expected.function_name
+                AND regexp_replace(p.prosrc, '^[[:space:]]+|[[:space:]]+$', '', 'g') = expected.source
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  JOIN pg_language l ON l.oid = p.prolang
+  WHERE n.nspname = current_schema()
+    AND p.pronargs = 0
+    AND p.prorettype = 'trigger'::regtype
+    AND l.lanname = 'plpgsql'
+    AND NOT p.prosecdef
+`
+
+function getFunctionSqlParts(functionName) {
+  const match = new RegExp(
+    `CREATE OR REPLACE FUNCTION\\s+${functionName}\\s*\\(\\)\\s+RETURNS\\s+trigger\\s+LANGUAGE\\s+plpgsql\\s+AS\\s+\\$\\$([\\s\\S]*?)\\$\\$;`,
+    'i',
+  ).exec(migrationSql)
+  assert.ok(match, `Expected ${functionName} in the direct messaging migration`)
+  return { definition: match[0], rawSource: match[1], expectedSource: match[1].trim() }
+}
+
+async function matchesFunctionCatalog(db, functionName, expectedSource) {
+  const result = await db.query(functionCatalogValidationSql, [functionName, expectedSource])
+  return result.rows[0].complete
+}
 
 function createFakeClient({
   alreadyApplied = false,
@@ -335,10 +369,7 @@ test('validates the exact source and trigger signature of both expected function
   const expectedSources = JSON.parse(validationCall.values[1])
   assert.deepEqual(
     expectedSources.map(({ function_name }) => function_name),
-    [
-      'enforce_direct_conversation_participant_pair',
-      'enforce_exactly_two_direct_conversation_participants',
-    ],
+    expectedFunctionNames,
   )
   for (const { function_name, source } of expectedSources) {
     const functionSql = new RegExp(
@@ -348,12 +379,86 @@ test('validates the exact source and trigger signature of both expected function
     assert.ok(functionSql)
     assert.equal(source, functionSql[1].trim())
   }
-  assert.ok(validationCall.sql.includes('btrim(p.prosrc) = e.source'))
+  assert.ok(
+    validationCall.sql.includes(
+      "regexp_replace(p.prosrc, '^[[:space:]]+|[[:space:]]+$', '', 'g') = e.source",
+    ),
+  )
   assert.ok(validationCall.sql.includes('p.pronargs = 0'))
   assert.ok(validationCall.sql.includes("p.prorettype = 'trigger'::regtype"))
   assert.ok(validationCall.sql.includes("l.lanname = 'plpgsql'"))
   assert.ok(validationCall.sql.includes('NOT p.prosecdef'))
   assert.ok(validationCall.sql.includes('SELECT count(*) = 2'))
+})
+
+test('matches PostgreSQL prosrc with surrounding CRLF and rejects changed function bodies', async () => {
+  const db = new PGlite()
+  try {
+    const functionParts = expectedFunctionNames.map((name) => ({
+      name,
+      ...getFunctionSqlParts(name),
+    }))
+    for (const { definition } of functionParts) {
+      await db.exec(definition)
+    }
+
+    for (const { name, rawSource, expectedSource } of functionParts) {
+      const catalog = await db.query(
+        `SELECT p.prosrc,
+                btrim(p.prosrc) = $2 AS default_btrim_matches,
+                regexp_replace(p.prosrc, '^[[:space:]]+|[[:space:]]+$', '', 'g') = $2 AS whitespace_trim_matches
+         FROM pg_proc p
+         JOIN pg_namespace n ON n.oid = p.pronamespace
+         WHERE n.nspname = current_schema() AND p.proname = $1 AND p.pronargs = 0`,
+        [name, expectedSource],
+      )
+      assert.equal(catalog.rows.length, 1)
+      assert.equal(catalog.rows[0].prosrc, rawSource)
+      assert.equal(catalog.rows[0].default_btrim_matches, false)
+      assert.equal(catalog.rows[0].whitespace_trim_matches, true)
+      assert.equal(await matchesFunctionCatalog(db, name, expectedSource), true)
+    }
+
+    const alteredDefinition = functionParts[0].definition.replace(
+      'DIRECT_PARTICIPANT_NOT_IN_PAIR',
+      'DIRECT_PARTICIPANT_WRONG_PAIR',
+    )
+    await db.exec(alteredDefinition)
+    assert.equal(
+      await matchesFunctionCatalog(db, functionParts[0].name, functionParts[0].expectedSource),
+      false,
+    )
+  } finally {
+    await db.close()
+  }
+})
+
+test('PostgreSQL enforces trigger-function argument rules and validator rejects return-type mismatches', async () => {
+  const argumentDb = new PGlite()
+  try {
+    await assert.rejects(
+      argumentDb.exec(
+        `CREATE FUNCTION ${expectedFunctionNames[0]}(integer) RETURNS trigger LANGUAGE plpgsql AS $fixture$BEGIN RETURN NULL; END;$fixture$;`,
+      ),
+      (error) => error.code === '42P13',
+    )
+  } finally {
+    await argumentDb.close()
+  }
+
+  const returnTypeDb = new PGlite()
+  try {
+    const expectedSource = 'BEGIN RETURN NULL; END;'
+    await returnTypeDb.exec(
+      `CREATE FUNCTION ${expectedFunctionNames[1]}() RETURNS text LANGUAGE plpgsql AS $fixture$${expectedSource}$fixture$;`,
+    )
+    assert.equal(
+      await matchesFunctionCatalog(returnTypeDb, expectedFunctionNames[1], expectedSource),
+      false,
+    )
+  } finally {
+    await returnTypeDb.close()
+  }
 })
 
 for (const [mismatch, catalogGuard] of [
