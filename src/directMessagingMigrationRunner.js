@@ -129,12 +129,12 @@ const schemaValidationSql = `
       ('direct_messages', 'created_at', 'now'),
       ('direct_message_attachments', 'created_at', 'now')
   ),
-  required_indexes(index_name, table_name, key_fragment, predicate_definition) AS (
+  required_indexes(index_name, table_name, key_names, descending_keys, nulls_first_keys, predicate_definition) AS (
     VALUES
-      ('direct_conversation_participants_user_idx', 'direct_conversation_participants', 'usingbtree(user_id,conversation_id)', NULL),
-      ('direct_messages_conversation_created_idx', 'direct_messages', 'usingbtree(conversation_id,created_atdesc,iddesc)', NULL),
-      ('direct_messages_unread_idx', 'direct_messages', 'usingbtree(conversation_id,read_at)', 'read_atisnullanddeleted_atisnull'),
-      ('direct_message_attachments_conversation_idx', 'direct_message_attachments', 'usingbtree(conversation_id,id)', NULL)
+      ('direct_conversation_participants_user_idx', 'direct_conversation_participants', ARRAY['user_id', 'conversation_id']::text[], ARRAY[false, false]::boolean[], ARRAY[false, false]::boolean[], NULL::text),
+      ('direct_messages_conversation_created_idx', 'direct_messages', ARRAY['conversation_id', 'created_at', 'id']::text[], ARRAY[false, true, true]::boolean[], ARRAY[false, true, true]::boolean[], NULL::text),
+      ('direct_messages_unread_idx', 'direct_messages', ARRAY['conversation_id', 'read_at']::text[], ARRAY[false, false]::boolean[], ARRAY[false, false]::boolean[], 'read_atisnullanddeleted_atisnull'),
+      ('direct_message_attachments_conversation_idx', 'direct_message_attachments', ARRAY['conversation_id', 'id']::text[], ARRAY[false, false]::boolean[], ARRAY[false, false]::boolean[], NULL::text)
   ),
   required_triggers(trigger_name, table_name, function_name, trigger_type, is_deferrable, is_initially_deferred, update_columns, is_constraint_trigger) AS (
     VALUES
@@ -232,17 +232,34 @@ const schemaValidationSql = `
      JOIN pg_namespace n ON n.oid = table_class.relnamespace
      JOIN pg_index i ON i.indrelid = table_class.oid
      JOIN pg_class index_class ON index_class.oid = i.indexrelid
+     JOIN pg_am am ON am.oid = index_class.relam
      WHERE n.nspname = current_schema()
        AND index_class.relname = r.index_name
        AND index_class.relkind = 'i'
+       AND am.amname = 'btree'
        AND i.indisvalid
        AND i.indisready
-       AND i.indnatts = 2
-       AND i.indnkeyatts = 2
+       AND i.indnatts = cardinality(r.key_names)
+       AND i.indnkeyatts = cardinality(r.key_names)
        AND NOT i.indisunique
-       AND position(
-         r.key_fragment IN regexp_replace(lower(pg_get_indexdef(index_class.oid)), '[[:space:]"]', '', 'g')
-       ) > 0
+       AND r.key_names = ARRAY(
+         SELECT a.attname::text
+         FROM generate_series(0, i.indnkeyatts - 1) AS key_column(key_position)
+         LEFT JOIN pg_attribute a
+           ON a.attrelid = i.indrelid
+          AND a.attnum = i.indkey[key_column.key_position]
+         ORDER BY key_column.key_position
+       )
+       AND r.descending_keys = ARRAY(
+         SELECT (i.indoption[key_column.key_position] & 1) <> 0
+         FROM generate_series(0, i.indnkeyatts - 1) AS key_column(key_position)
+         ORDER BY key_column.key_position
+       )
+       AND r.nulls_first_keys = ARRAY(
+         SELECT (i.indoption[key_column.key_position] & 2) <> 0
+         FROM generate_series(0, i.indnkeyatts - 1) AS key_column(key_position)
+         ORDER BY key_column.key_position
+       )
        AND (
          (r.predicate_definition IS NULL AND i.indpred IS NULL)
          OR (

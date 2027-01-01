@@ -104,6 +104,12 @@ function assertClientClosed(fake) {
   assert.equal(fake.calls.filter((call) => call.type === 'end').length, 1)
 }
 
+function getSchemaValidationCall(fake) {
+  return fake.calls.find(
+    (call) => call.type === 'query' && call.sql.includes('AS indexes_complete'),
+  )
+}
+
 function createLockState() {
   let locked = false
   const waiters = []
@@ -290,6 +296,89 @@ test('accepts PostgreSQL normalized comparisons for the byte-size BETWEEN constr
     ),
   )
 })
+
+test('validates exact index keys, key order, sort direction, null ordering, and predicate', async () => {
+  const fake = createFakeClient()
+  await applyDirectMessagingMigration({
+    connectionString,
+    expectedDirectHost,
+    clientFactory: () => fake.client,
+  })
+
+  const validationSql = getSchemaValidationCall(fake).sql
+  assert.ok(migrationSql.includes(
+    'ON direct_messages(conversation_id, created_at DESC, id DESC)',
+  ))
+  assert.ok(validationSql.includes(
+    "ARRAY['conversation_id', 'created_at', 'id']::text[], ARRAY[false, true, true]::boolean[], ARRAY[false, true, true]::boolean[]",
+  ))
+  assert.ok(validationSql.includes('i.indnatts = cardinality(r.key_names)'))
+  assert.ok(validationSql.includes('i.indnkeyatts = cardinality(r.key_names)'))
+  assert.ok(validationSql.includes('r.key_names = ARRAY('))
+  assert.ok(validationSql.includes('(i.indoption[key_column.key_position] & 1) <> 0'))
+  assert.ok(validationSql.includes('(i.indoption[key_column.key_position] & 2) <> 0'))
+  assert.ok(validationSql.includes("am.amname = 'btree'"))
+  assert.ok(validationSql.includes("= r.predicate_definition"))
+  assert.equal(validationSql.includes('i.indnatts = 2'), false)
+  assert.equal(validationSql.includes('key_fragment'), false)
+})
+
+test('validates the exact source and trigger signature of both expected functions', async () => {
+  const fake = createFakeClient()
+  await applyDirectMessagingMigration({
+    connectionString,
+    expectedDirectHost,
+    clientFactory: () => fake.client,
+  })
+
+  const validationCall = getSchemaValidationCall(fake)
+  const expectedSources = JSON.parse(validationCall.values[1])
+  assert.deepEqual(
+    expectedSources.map(({ function_name }) => function_name),
+    [
+      'enforce_direct_conversation_participant_pair',
+      'enforce_exactly_two_direct_conversation_participants',
+    ],
+  )
+  for (const { function_name, source } of expectedSources) {
+    const functionSql = new RegExp(
+      `CREATE OR REPLACE FUNCTION\\s+${function_name}\\s*\\(\\)\\s+RETURNS\\s+trigger\\s+LANGUAGE\\s+plpgsql\\s+AS\\s+\\$\\$([\\s\\S]*?)\\$\\$;`,
+      'i',
+    ).exec(migrationSql)
+    assert.ok(functionSql)
+    assert.equal(source, functionSql[1].trim())
+  }
+  assert.ok(validationCall.sql.includes('btrim(p.prosrc) = e.source'))
+  assert.ok(validationCall.sql.includes('p.pronargs = 0'))
+  assert.ok(validationCall.sql.includes("p.prorettype = 'trigger'::regtype"))
+  assert.ok(validationCall.sql.includes("l.lanname = 'plpgsql'"))
+  assert.ok(validationCall.sql.includes('NOT p.prosecdef'))
+  assert.ok(validationCall.sql.includes('SELECT count(*) = 2'))
+})
+
+for (const [mismatch, catalogGuard] of [
+  ['argument count', 'p.pronargs = 0'],
+  ['return type', "p.prorettype = 'trigger'::regtype"],
+]) {
+  test(`rolls back when a trigger function has an incompatible ${mismatch}`, async () => {
+    const fake = createFakeClient({ schemaValidation: { functions_complete: false } })
+    await assert.rejects(
+      applyDirectMessagingMigration({
+        connectionString,
+        expectedDirectHost,
+        clientFactory: () => fake.client,
+      }),
+      /Failed validation checks: functions_complete/,
+    )
+
+    const validationCall = getSchemaValidationCall(fake)
+    assert.ok(validationCall.sql.includes(catalogGuard))
+    const queries = fake.calls.filter((call) => call.type === 'query')
+    assert.equal(queries.at(-1).sql, 'ROLLBACK')
+    assert.equal(queries.some((call) => call.sql.includes('INSERT INTO schema_migrations')), false)
+    assertClientClosed(fake)
+  })
+}
 
 for (const [field, label] of [
   ['indexes_complete', 'indexes'],
