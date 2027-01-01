@@ -20,9 +20,9 @@ npm run seed
 npm start
 ```
 
-Set `DEMO_MODE=false` and a valid `DATABASE_URL` before using a durable environment. The schema is in `schema.sql`; migrations require a configured PostgreSQL connection through `npm run migrate`.
+Set `DEMO_MODE=false` and a valid `DATABASE_URL` before using a durable environment. The schema is in `schema.sql`; the ordinary `npm run migrate` command applies schema setup and every pending migration. Use it only when the full pending migration set is intended. For only the Personal Messaging migration, use the dedicated procedure below.
 
-For an existing deployment, run `npm run migrate` with `DATABASE_URL_UNPOOLED` set to the direct PostgreSQL connection string before deploying. The migration runner applies all unapplied SQL files transactionally, including `migrations/20261219_add_voice_room_seats.sql`. Room seats expire after 45 seconds without a heartbeat so process failure cannot reserve seats indefinitely.
+For an existing deployment that needs the full pending migration set, run `npm run migrate` with `DATABASE_URL_UNPOOLED` set to the direct PostgreSQL connection string before deploying. The migration runner applies all unapplied SQL files transactionally, including `migrations/20261219_add_voice_room_seats.sql`. Room seats expire after 45 seconds without a heartbeat so process failure cannot reserve seats indefinitely.
 
 For Render, run the service from the `backend` directory with `npm start`, set `DEMO_MODE=false`, provide the runtime PostgreSQL `DATABASE_URL`, and set `CLIENT_URL=https://win-chat-frontend.vercel.app`. Use the pooled PostgreSQL URL for application requests; use a direct URL as `DATABASE_URL_UNPOOLED` for migrations.
 
@@ -150,7 +150,7 @@ This command accepts no migration filename or filesystem path. It reads only the
 
 In one transaction, the runner takes a PostgreSQL transaction-scoped advisory lock shared with `npm run migrate`, checks `schema_migrations`, verifies `users.id` is a non-null unique UUID, refuses to proceed if unrecorded direct-messaging objects already exist, executes the selected migration, validates the resulting tables, columns, defaults, indexes, constraints, functions, and triggers, then records the migration name. An already-recorded migration is not executed again; an incomplete schema is reported as an error. On failure it rolls back, which releases the lock. Other migration tooling that does not use this advisory lock is not serialized by these commands.
 
-The existing `npm run migrate` command still applies schema setup and every pending migration; its migration scope is unchanged, and it now shares the advisory lock. The dedicated command does not create a backup or prove that a connection is production; verify both independently before use. The new REST and socket integration tests exercise authenticated users in demo-memory mode; production PostgreSQL behavior still needs staging validation before rollout.
+The ordinary `npm run migrate` command still applies `schema.sql` and every pending migration transactionally; it is not the single-migration procedure above. The dedicated command does not create a backup or prove that a connection is production; verify both independently before use. After staging validation and approval, run the backend with `DEMO_MODE=false` and its normal durable `DATABASE_URL`. The new REST and socket integration tests exercise authenticated users in demo-memory mode; production PostgreSQL behavior still needs staging validation before rollout.
 
 Public profile responses expose display name, username, avatar, bio, level, and follower/following counts; they do not include email or wallet data.
 
