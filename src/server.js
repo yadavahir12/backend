@@ -22,6 +22,7 @@ import {
   removeAndroidDeviceToken,
 } from './androidDeviceTokens.js'
 import { inspectFirebaseAdminInitialization, sendAndroidNotification } from './firebaseMessaging.js'
+import { sendAndroidDirectMessageNotification } from './androidDirectMessageNotifications.js'
 import { sendPendingAndroidGameResultNotifications } from './androidGameResultNotifications.js'
 import { registerFcmRoutes } from './fcmRoutes.js'
 import {
@@ -1196,6 +1197,15 @@ app.post('/api/direct-conversations/:conversationId/messages', {
     }
     for (const participant of conversation.participants) {
       io.to(`direct:user:${participant.id}`).emit('conversation.updated', { conversationId })
+    }
+    if (!demoMode && recipientId) {
+      void sendAndroidDirectMessageNotification({
+        senderId: request.user.id,
+        recipientId,
+        conversationId,
+        message,
+        senderName: request.user.displayName || request.user.username,
+      })
     }
   }
   return reply.code(created ? 201 : 200).send({ success: true, data: message })

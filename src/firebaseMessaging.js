@@ -92,8 +92,11 @@ export async function sendAndroidNotification(
   for (let offset = 0; offset < tokens.length; offset += MAX_BATCH_SIZE) {
     const batch = tokens.slice(offset, offset + MAX_BATCH_SIZE)
     const android = { priority: 'high' }
-    if (options.androidNotificationTag) {
-      android.notification = { tag: options.androidNotificationTag }
+    const androidNotification = {}
+    if (options.androidNotificationTag) androidNotification.tag = options.androidNotificationTag
+    if (options.androidNotificationChannelId) androidNotification.channelId = options.androidNotificationChannelId
+    if (Object.keys(androidNotification).length) {
+      android.notification = androidNotification
     }
     const result = await messaging.sendEachForMulticast({
       tokens: batch,

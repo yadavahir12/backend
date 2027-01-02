@@ -73,6 +73,8 @@ Set `FIREBASE_SERVICE_ACCOUNT_JSON` in the backend deployment to the Firebase se
 
 FCM requests are sent in sequential batches of at most 500 Android tokens. Only tokens reported as unregistered or invalid by FCM are removed; other delivery failures are reported but retained for retry. Token values and service-account credentials are never included in API responses or application logs.
 
+New persisted personal messages also trigger an Android-only FCM notification to the other conversation participant's registered Android devices. The notification includes the sender's display name and message text, uses the `otazexplay_personal_messages` Android channel, and opens that conversation when tapped. Duplicate message retries do not send another notification; FCM delivery failure does not undo the saved message. No web-push or PWA notification behavior is added.
+
 Group messages accept an optional `replyToMessageId` that must reference a message in the same group. `DELETE /api/groups/:id/messages/:messageId` deletes a message for everyone; only its sender can perform this operation. Deleted messages remain in history as “This message was deleted,” and their reply previews update accordingly. Group members receive `message.created` and `message.deleted` Socket.IO events.
 
 ## Private messaging

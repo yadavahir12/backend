@@ -83,3 +83,26 @@ test('Android notification tags remain scoped to callers that request them', asy
     notification: { tag: 'notification-id' },
   })
 })
+
+test('Android notifications use the requested channel without changing the existing default', async () => {
+  let message
+  await sendAndroidNotification(['device-token'], {
+    title: 'Title',
+    body: 'Body',
+    data: { type: 'personal_message' },
+  }, {
+    messaging: {
+      async sendEachForMulticast(value) {
+        message = value
+        return { responses: [{ success: true }], successCount: 1, failureCount: 0 }
+      },
+    },
+    async deleteTokens() { return 0 },
+    androidNotificationChannelId: 'otazexplay_personal_messages',
+  })
+
+  assert.deepEqual(message.android, {
+    priority: 'high',
+    notification: { channelId: 'otazexplay_personal_messages' },
+  })
+})
